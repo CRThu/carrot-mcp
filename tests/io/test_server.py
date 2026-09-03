@@ -1,26 +1,26 @@
-"""Tests for MCP IO Server tools."""
+"""Comprehensive tests for MCP IO Server tools based on carrot-io engine."""
+from __future__ import annotations
 
-import time
+import asyncio
 from unittest.mock import MagicMock, patch
 
-import serial
+import pytest
+from cio.testing.mock import MockTransport
 
-from carrot_mcp_io.channel import Channel
-from carrot_mcp_io.transport import SerialTransport
-from carrot_mcp_io.logger import HistoryLogger
 from carrot_mcp_io.server import (
-    _channels,
-    _loggers,
-    _cleanup_channel,
+    _cleanup_device,
+    _configs,
     _decode,
+    _devices,
     _encode,
     _format_result,
-    _get_channel,
+    _get_device,
     _shutdown_all,
     close,
+    history,
     list_transports,
     open,
-    history,
+    query,
     read,
     recv,
     script,
@@ -29,45 +29,38 @@ from carrot_mcp_io.server import (
 )
 
 
-def _make_mock_port(is_open=True):
-    ser = MagicMock()
-    ser.is_open = is_open
-    ser.timeout = 1.0
-    ser.in_waiting = 0
-    ser.out_waiting = 0
-    return ser
+@pytest.fixture(autouse=True)
+def cleanup_devices():
+    """Ensure clean registry before and after each test."""
+    _shutdown_all()
+    yield
+    _shutdown_all()
 
 
-def _make_mock_channel(port: str, is_open=True):
-    ser = _make_mock_port(is_open)
-    transport = SerialTransport(ser)
-    ch = Channel(transport, rx_maxlen=1024, tx_maxlen=1024)
-    logger = HistoryLogger(max_entries=100)
-    ch.attach(logger.on_event)
-    ch.start()
-    _channels[port] = ch
-    _loggers[port] = logger
-    return ch
+def _register_mock(port: str = "COM3", is_open: bool = True) -> MockTransport:
+    """Register an in-memory mock transport into the server session registry."""
+    dev = MockTransport(address=port)
+    dev._is_open = is_open
+    _devices[port] = dev
+    _configs[port] = {
+        "transport": "serial",
+        "read_timeout": 1.0,
+        "write_timeout": 1.0,
+    }
+    return dev
 
 
-def setup_function():
-    for ch in _channels.values():
-        ch.stop()
-    _channels.clear()
-    _loggers.clear()
-
-
-# --- version ---
+# ==============================================================================
+# 1. Version & Encoding / Decoding Helpers
+# ==============================================================================
 
 
 def test_version():
-    result = version()
-    assert result["status"] == "ok"
-    assert result["name"] == "carrot-mcp-io"
-    assert isinstance(result["version"], str)
-
-
-# --- _encode / _decode / _format_result ---
+    res = version()
+    assert res["status"] == "ok"
+    assert res["name"] == "carrot-mcp-io"
+    assert isinstance(res["version"], str)
+    assert "carrot-io" in res["backend"]
 
 
 def test_encode_hex():
@@ -95,83 +88,68 @@ def test_encode_ascii_mixed():
 
 
 def test_decode_hex():
-    result = _decode("4142", "hex")
-    assert result == b"\x41\x42"
-
-
-def test_decode_ascii():
-    result = _decode("AB", "ascii")
-    assert result == b"AB"
-
-
-def test_decode_ascii_newline():
-    result = _decode("Hello\\nWorld", "ascii")
-    assert result == b"Hello\nWorld"
-
-
-def test_decode_ascii_hex_escape():
-    result = _decode("\\x41\\x42", "ascii")
-    assert result == b"AB"
-
-
-def test_decode_ascii_mixed():
-    result = _decode("A\\nB\\x00C", "ascii")
-    assert result == b"A\nB\x00C"
-
-
-def test_decode_ascii_tab():
-    result = _decode("a\\tb", "ascii")
-    assert result == b"a\tb"
+    assert _decode("4142", "hex") == b"\x41\x42"
+    assert _decode("aabbcc", "hex") == b"\xaa\xbb\xcc"
 
 
 def test_decode_hex_empty():
-    result = _decode("", "hex")
-    assert result == b""
+    assert _decode("", "hex") == b""
+
+
+def test_decode_ascii():
+    assert _decode("AB", "ascii") == b"AB"
 
 
 def test_decode_ascii_empty():
-    result = _decode("", "ascii")
-    assert result == b""
+    assert _decode("", "ascii") == b""
+
+
+def test_decode_ascii_newline():
+    assert _decode("Hello\\nWorld", "ascii") == b"Hello\nWorld"
+
+
+def test_decode_ascii_tab():
+    assert _decode("Col1\\tCol2", "ascii") == b"Col1\tCol2"
+
+
+def test_decode_ascii_hex_escape():
+    assert _decode("\\x41\\x42", "ascii") == b"AB"
+
+
+def test_decode_ascii_mixed():
+    assert _decode("A\\nB\\x00C", "ascii") == b"A\nB\x00C"
 
 
 def test_decode_ascii_escape_backslash_n():
-    result = _decode("Hello\\nWorld", "ascii")
-    assert result == b"Hello\nWorld"
+    assert _decode("line1\\nline2", "ascii") == b"line1\nline2"
 
 
 def test_decode_ascii_escape_backslash_t():
-    result = _decode("a\\tb", "ascii")
-    assert result == b"a\tb"
+    assert _decode("a\\tb", "ascii") == b"a\tb"
 
 
 def test_decode_ascii_escape_backslash_r():
-    result = _decode("a\\rb", "ascii")
-    assert result == b"a\rb"
+    assert _decode("a\\rb", "ascii") == b"a\rb"
 
 
 def test_decode_ascii_escape_backslash_0():
-    result = _decode("\\x00", "ascii")
-    assert result == b"\x00"
+    assert _decode("a\\0b", "ascii") == b"a\x00b"
 
 
 def test_decode_ascii_escape_hex_bytes():
-    result = _decode("\\x41\\x42\\x43", "ascii")
-    assert result == b"ABC"
+    assert _decode("\\x48\\x65\\x6c\\x6c\\x6f", "ascii") == b"Hello"
 
 
 def test_decode_ascii_mixed_escapes():
-    result = _decode("A\\nB\\tC\\x00D", "ascii")
-    assert result == b"A\nB\tC\x00D"
+    assert _decode("\\x41\\n\\x42\\t\\r", "ascii") == b"A\nB\t\r"
 
 
 def test_decode_ascii_invalid_escape_z():
-    result = _decode("test\\z", "ascii")
-    assert result == b"test\\z"
+    assert _decode("\\z", "ascii") == b"\\z"
 
 
 def test_decode_ascii_invalid_escape_question():
-    result = _decode("a\\?b", "ascii")
-    assert result == b"a\\?b"
+    assert _decode("\\?", "ascii") == b"\\?"
 
 
 def test_decode_ascii_latin1_chars():
@@ -180,622 +158,841 @@ def test_decode_ascii_latin1_chars():
 
 
 def test_format_result_hex():
-    result = _format_result(b"\x41\x42", "hex")
-    assert result == {"length": 2, "data": "4142"}
+    assert _format_result(b"\x01\x02", "hex") == {"length": 2, "data": "0102"}
 
 
 def test_format_result_ascii():
-    result = _format_result(b"AB", "ascii")
-    assert result == {"length": 2, "data": "AB"}
+    assert _format_result(b"OK", "ascii") == {"length": 2, "data": "OK"}
 
 
 def test_format_result_empty():
-    result = _format_result(b"", "hex")
-    assert result == {"length": 0, "data": ""}
+    assert _format_result(b"", "hex") == {"length": 0, "data": ""}
+    assert _format_result(b"", "ascii") == {"length": 0, "data": ""}
 
 
-# --- _get_channel ---
+# ==============================================================================
+# 2. Internal Device Registry & Lifecycle Helpers
+# ==============================================================================
+
 
+def test_get_device_not_exists():
+    assert _get_device("COM99") is None
 
-def test_get_channel_not_exists():
-    assert _get_channel("COM99") is None
 
+def test_get_device_open():
+    dev = _register_mock("COM3", is_open=True)
+    assert _get_device("COM3") is dev
+
+
+def test_get_device_closed():
+    _register_mock("COM3", is_open=False)
+    assert _get_device("COM3") is None
+    assert "COM3" not in _devices
+
+
+@pytest.mark.asyncio
+async def test_cleanup_device():
+    dev = _register_mock("COM3", is_open=True)
+    await _cleanup_device("COM3")
+    assert "COM3" not in _devices
+    assert not dev.is_open
+
+
+@pytest.mark.asyncio
+async def test_cleanup_device_not_exists():
+    await _cleanup_device("COM99")  # should not raise
+
+
+@pytest.mark.asyncio
+async def test_cleanup_device_exception():
+    dev = _register_mock("COM3", is_open=True)
+    with patch.object(dev, "close", side_effect=Exception("close failed")):
+        await _cleanup_device("COM3")
+        assert "COM3" not in _devices
+
+
+# ==============================================================================
+# 3. list_transports
+# ==============================================================================
+
+
+def test_list_transports():
+    with patch("cio.scan", return_value=[{"port": "COM1", "description": "USB Serial", "hwid": "USB\\123"}]):
+        res = list_transports()
+        assert res["status"] == "ok"
+        assert "serial" in res["transports"]
+        assert len(res["serial_ports"]) == 1
+        assert res["serial_ports"][0]["port"] == "COM1"
+
+
+def test_list_transports_empty():
+    with patch("cio.scan", return_value=[]):
+        res = list_transports()
+        assert res["status"] == "ok"
+        assert res["serial_ports"] == []
+
+
+# ==============================================================================
+# 4. open & close
+# ==============================================================================
+
+
+@pytest.mark.asyncio
+async def test_open_serial_success():
+    mock_dev = MockTransport()
+    with patch("cio.connect", return_value=mock_dev):
+        res = await open(port="COM3", transport="serial", baudrate=115200)
+        assert res["status"] == "ok"
+        assert res["port"] == "COM3"
+        assert res["transport"] == "serial"
+        assert res["baudrate"] == 115200
+        assert mock_dev.is_open
+
+
+@pytest.mark.asyncio
+async def test_open_custom_params():
+    mock_dev = MockTransport()
+    with patch("cio.connect", return_value=mock_dev) as mock_conn:
+        res = await open(
+            port="COM3",
+            transport="serial",
+            baudrate=9600,
+            bytesize=7,
+            parity="E",
+            stopbits=2,
+            read_timeout=2.5,
+            write_timeout=3.5,
+        )
+        assert res["status"] == "ok"
+        assert res["baudrate"] == 9600
+        assert _configs["COM3"]["read_timeout"] == 2.5
+        assert _configs["COM3"]["write_timeout"] == 3.5
+        args, kwargs = mock_conn.call_args
+        target_url = args[0]
+        assert "baud=9600" in target_url
+        assert "bytesize=7" in target_url
+        assert "parity=E" in target_url
+        assert "stopbits=2" in target_url
+
+
+@pytest.mark.asyncio
+async def test_open_tcp_success():
+    mock_dev = MockTransport()
+    with patch("cio.connect", return_value=mock_dev):
+        res = await open(port="net1", transport="tcp", host="127.0.0.1", net_port=5000)
+        assert res["status"] == "ok"
+        assert res["port"] == "net1"
+        assert res["transport"] == "tcp"
+        assert res["host"] == "127.0.0.1"
+        assert res["net_port"] == 5000
+
+
+@pytest.mark.asyncio
+async def test_open_udp_success():
+    mock_dev = MockTransport()
+    with patch("cio.connect", return_value=mock_dev):
+        res = await open(port="udp1", transport="udp", host="127.0.0.1", net_port=8888)
+        assert res["status"] == "ok"
+        assert res["port"] == "udp1"
+        assert res["transport"] == "udp"
+
+
+@pytest.mark.asyncio
+async def test_open_already_open():
+    _register_mock("COM3")
+    res = await open(port="COM3")
+    assert res["status"] == "ok"
+    assert "already open" in res["message"]
+
+
+@pytest.mark.asyncio
+async def test_open_invalid_transport():
+    res = await open(port="COM3", transport="invalid")
+    assert res["status"] == "error"
+    assert "Unknown transport" in res["message"]
+
+
+@pytest.mark.asyncio
+async def test_open_tcp_missing_params():
+    res1 = await open(port="t1", transport="tcp", host="", net_port=5000)
+    assert res1["status"] == "error"
+    assert "host is required" in res1["message"]
+
+    res2 = await open(port="t1", transport="tcp", host="127.0.0.1", net_port=0)
+    assert res2["status"] == "error"
+    assert "net_port is required" in res2["message"]
+
+
+@pytest.mark.asyncio
+async def test_open_udp_missing_params():
+    res1 = await open(port="u1", transport="udp", host="", net_port=8888)
+    assert res1["status"] == "error"
+    assert "host is required" in res1["message"]
+
+    res2 = await open(port="u1", transport="udp", host="127.0.0.1", net_port=0)
+    assert res2["status"] == "error"
+    assert "net_port is required" in res2["message"]
+
+
+@pytest.mark.asyncio
+async def test_open_permission_error_diagnostics():
+    with patch("cio.connect", side_effect=PermissionError("Access is denied")):
+        res = await open(port="COM3")
+        assert res["status"] == "error"
+        assert "locked by another process" in res["message"]
+
+
+@pytest.mark.asyncio
+async def test_open_not_found_diagnostics():
+    with patch("cio.connect", side_effect=FileNotFoundError("NoSuchPort")), patch(
+        "cio.scan", return_value=[{"port": "COM1"}]
+    ):
+        res = await open(port="COM9")
+        assert res["status"] == "error"
+        assert "not found" in res["message"]
+        assert "COM1" in res["message"]
+
+
+@pytest.mark.asyncio
+async def test_close_success():
+    dev = _register_mock("COM3")
+    res = await close(port="COM3")
+    assert res["status"] == "ok"
+    assert res["port"] == "COM3"
+    assert not dev.is_open
+    assert _get_device("COM3") is None
+
+
+@pytest.mark.asyncio
+async def test_close_not_open():
+    res = await close(port="COM_NONEXISTENT")
+    assert res["status"] == "error"
+    assert "not open" in res["message"]
+
+
+@pytest.mark.asyncio
+async def test_close_exception_in_close():
+    dev = _register_mock("COM3")
+    with patch.object(dev, "close", side_effect=Exception("hardware error")):
+        res = await close(port="COM3")
+        assert res["status"] == "ok"
+        assert "COM3" not in _devices
+
+
+# ==============================================================================
+# 5. write
+# ==============================================================================
+
+
+@pytest.mark.asyncio
+async def test_write_hex():
+    dev = _register_mock("COM3")
+    res = await write(port="COM3", hex="55AA")
+    assert res["status"] == "ok"
+    assert res["bytes_written"] == 2
+    assert dev.tx_history[-1] == b"\x55\xAA"
+
+
+@pytest.mark.asyncio
+async def test_write_ascii():
+    dev = _register_mock("COM3")
+    res = await write(port="COM3", ascii="Hello")
+    assert res["status"] == "ok"
+    assert res["bytes_written"] == 5
+    assert dev.tx_history[-1] == b"Hello"
+
+
+@pytest.mark.asyncio
+async def test_write_ascii_with_escape():
+    dev = _register_mock("COM3")
+    res = await write(port="COM3", ascii="Hello\\n")
+    assert res["status"] == "ok"
+    assert res["bytes_written"] == 6
+    assert dev.tx_history[-1] == b"Hello\n"
+
+
+@pytest.mark.asyncio
+async def test_write_ascii_hex_escape():
+    dev = _register_mock("COM3")
+    res = await write(port="COM3", ascii="\\x41")
+    assert res["status"] == "ok"
+    assert res["bytes_written"] == 1
+    assert dev.tx_history[-1] == b"A"
+
+
+@pytest.mark.asyncio
+async def test_write_both_params():
+    _register_mock("COM3")
+    res = await write(port="COM3", hex="55", ascii="AA")
+    assert res["status"] == "error"
+    assert "Provide only one" in res["message"]
+
+
+@pytest.mark.asyncio
+async def test_write_no_params():
+    _register_mock("COM3")
+    res = await write(port="COM3")
+    assert res["status"] == "error"
+    assert "Provide hex or ascii" in res["message"]
+
+
+@pytest.mark.asyncio
+async def test_write_invalid_hex():
+    _register_mock("COM3")
+    res = await write(port="COM3", hex="ZZZZ")
+    assert res["status"] == "error"
+    assert "Invalid hex string" in res["message"]
+
+
+@pytest.mark.asyncio
+async def test_write_not_open():
+    res = await write(port="NONEXISTENT", hex="55")
+    assert res["status"] == "error"
+    assert "not open" in res["message"]
+
+
+@pytest.mark.asyncio
+async def test_write_timeout():
+    dev = _register_mock("COM3")
+    with patch.object(dev, "write", side_effect=asyncio.TimeoutError):
+        res = await write(port="COM3", hex="55")
+        assert res["status"] == "error"
+        assert "Write timed out" in res["message"]
+
+
+@pytest.mark.asyncio
+async def test_write_exception():
+    dev = _register_mock("COM3")
+    with patch.object(dev, "write", side_effect=Exception("write failed")):
+        res = await write(port="COM3", hex="55")
+        assert res["status"] == "error"
+        assert "COM3" not in _devices
+
+
+# ==============================================================================
+# 6. read & recv
+# ==============================================================================
+
+
+@pytest.mark.asyncio
+async def test_read_default():
+    dev = _register_mock("COM3")
+    dev.push_rx(b"\x01\x02\x03\x04")
+
+    res = await read(port="COM3", size=2, fmt="hex")
+    assert res["status"] == "ok"
+    assert res["length"] == 2
+    assert res["data"] == "0102"
+
+
+@pytest.mark.asyncio
+async def test_read_empty():
+    _register_mock("COM3")
+    res = await read(port="COM3", size=10, timeout=0.01)
+    assert res["status"] == "ok"
+    assert res["length"] == 0
+    assert res["data"] == ""
+
+
+@pytest.mark.asyncio
+async def test_read_fmt_hex():
+    dev = _register_mock("COM3")
+    dev.push_rx(b"\xAA\xBB")
+    res = await read(port="COM3", size=2, fmt="hex")
+    assert res["status"] == "ok"
+    assert res["data"] == "AABB"
+
+
+@pytest.mark.asyncio
+async def test_read_fmt_ascii():
+    dev = _register_mock("COM3")
+    dev.push_rx(b"Hello\n")
+    res = await read(port="COM3", size=10, fmt="ascii")
+    assert res["status"] == "ok"
+    assert res["length"] == 6
+    assert res["data"] == "Hello\n"
+
+
+@pytest.mark.asyncio
+async def test_read_with_timeout_override():
+    dev = _register_mock("COM3")
+    dev.push_rx(b"1234")
+    res = await read(port="COM3", size=4, timeout=0.5)
+    assert res["status"] == "ok"
+    assert res["length"] == 4
+
+
+@pytest.mark.asyncio
+async def test_read_until_delimiter():
+    dev = _register_mock("COM3")
+    dev.push_rx(b"LINE1\nLINE2\n")
+
+    res = await read(port="COM3", until="\\n", fmt="ascii")
+    assert res["status"] == "ok"
+    assert res["data"] == "LINE1\n"
+
+    res2 = await read(port="COM3", until="\\n", fmt="ascii")
+    assert res2["status"] == "ok"
+    assert res2["data"] == "LINE2\n"
+
+
+@pytest.mark.asyncio
+async def test_read_exact():
+    dev = _register_mock("COM3")
+    dev.push_rx(b"\xAA\xBB\xCC\xDD")
+
+    res = await read(port="COM3", size=4, exact=True, fmt="hex")
+    assert res["status"] == "ok"
+    assert res["length"] == 4
+    assert res["data"] == "AABBCCDD"
+
+
+@pytest.mark.asyncio
+async def test_read_not_open():
+    res = await read(port="COM_DEAD")
+    assert res["status"] == "error"
+    assert "not open" in res["message"]
+
+
+@pytest.mark.asyncio
+async def test_read_not_open_after_close():
+    _register_mock("COM3")
+    await close(port="COM3")
+    res = await read(port="COM3")
+    assert res["status"] == "error"
+    assert "not open" in res["message"]
 
-def test_get_channel_closed():
-    _make_mock_channel("COM1", is_open=False)
-    assert _get_channel("COM1") is None
-    assert "COM1" not in _channels
 
-
-def test_get_channel_open():
-    ch = _make_mock_channel("COM1", is_open=True)
-    assert _get_channel("COM1") is ch
-
-
-# --- list_transports ---
-
-
-@patch("carrot_mcp_io.server.serial.tools.list_ports.comports")
-def test_list_transports(mock_comports):
-    port1 = MagicMock()
-    port1.device = "COM3"
-    port1.description = "USB Serial"
-    port1.hwid = "USB VID:PID=1234:5678"
-    mock_comports.return_value = [port1]
-    result = list_transports()
-    assert result["status"] == "ok"
-    assert "serial" in result["transports"]
-    assert "tcp" in result["transports"]
-    assert "udp" in result["transports"]
-    assert len(result["serial_ports"]) == 1
-    assert result["serial_ports"][0]["port"] == "COM3"
-
-
-@patch("carrot_mcp_io.server.serial.tools.list_ports.comports")
-def test_list_transports_empty(mock_comports):
-    mock_comports.return_value = []
-    result = list_transports()
-    assert result["status"] == "ok"
-    assert result["serial_ports"] == []
-
-
-# --- open (serial) ---
-
-
-@patch("carrot_mcp_io.server.serial.Serial")
-def test_open_success(mock_serial_cls):
-    mock_serial_cls.return_value = _make_mock_port()
-    result = open("COM3")
-    assert result["status"] == "ok"
-    assert result["port"] == "COM3"
-    assert result["baudrate"] == 115200
-    assert result["transport"] == "serial"
-    assert "COM3" in _channels
-
-
-@patch("carrot_mcp_io.server.serial.Serial")
-def test_open_custom_params(mock_serial_cls):
-    mock_serial_cls.return_value = _make_mock_port()
-    result = open("COM5", baudrate=9600, parity="E", stopbits=2)
-    assert result["status"] == "ok"
-    assert result["baudrate"] == 9600
-    mock_serial_cls.assert_called_once_with(
-        port="COM5", baudrate=9600, bytesize=8,
-        parity="E", stopbits=2,
-        timeout=1.0, write_timeout=1.0,
-    )
-
-
-@patch("carrot_mcp_io.server.serial.Serial")
-def test_open_write_timeout_propagates_to_channel(mock_serial_cls):
-    mock_serial_cls.return_value = _make_mock_port()
-    open("COM3", write_timeout=2.5)
-    ch = _channels["COM3"]
-    assert ch.write_timeout == 2.5
-
-
-@patch("carrot_mcp_io.server.serial.Serial")
-def test_open_read_timeout_propagates_to_channel(mock_serial_cls):
-    mock_serial_cls.return_value = _make_mock_port()
-    open("COM3", read_timeout=3.0)
-    ch = _channels["COM3"]
-    assert ch.read_timeout == 3.0
-
-
-@patch("carrot_mcp_io.server.serial.Serial")
-def test_open_already_open(mock_serial_cls):
-    _make_mock_channel("COM3")
-    result = open("COM3")
-    assert result["status"] == "ok"
-    assert "already open" in result["message"]
-    mock_serial_cls.assert_not_called()
-
-
-@patch("carrot_mcp_io.server.serial.Serial")
-def test_open_exception(mock_serial_cls):
-    mock_serial_cls.side_effect = serial.SerialException("port not found")
-    result = open("COM99")
-    assert result["status"] == "error"
-    assert "port not found" in result["message"]
-    assert "COM99" not in _channels
-
-
-@patch("carrot_mcp_io.server.serial.Serial")
-def test_open_attaches_logger(mock_serial_cls):
-    mock_serial_cls.return_value = _make_mock_port()
-    open("COM3")
-    ch = _channels["COM3"]
-    assert "COM3" in _loggers
-    assert len(ch._observers) == 1
-
-
-# --- open (tcp) ---
-
-
-@patch("carrot_mcp_io.server.socket.socket")
-def test_open_tcp_success(mock_socket_cls):
-    mock_sock = MagicMock()
-    mock_sock.recv.return_value = b""
-    mock_socket_cls.return_value = mock_sock
-    result = open("device1", transport="tcp", host="192.168.1.100", net_port=5000)
-    assert result["status"] == "ok"
-    assert result["port"] == "device1"
-    assert result["transport"] == "tcp"
-    assert result["host"] == "192.168.1.100"
-    assert result["net_port"] == 5000
-    assert "device1" in _channels
-    mock_sock.connect.assert_called_once_with(("192.168.1.100", 5000))
-
-
-def test_open_tcp_missing_host():
-    result = open("device1", transport="tcp", net_port=5000)
-    assert result["status"] == "error"
-    assert "host is required" in result["message"]
-
-
-def test_open_tcp_missing_port():
-    result = open("device1", transport="tcp", host="192.168.1.100")
-    assert result["status"] == "error"
-    assert "net_port is required" in result["message"]
-
-
-@patch("carrot_mcp_io.server.socket.socket")
-def test_open_tcp_connection_error(mock_socket_cls):
-    mock_sock = MagicMock()
-    mock_sock.connect.side_effect = OSError("connection refused")
-    mock_socket_cls.return_value = mock_sock
-    result = open("device1", transport="tcp", host="192.168.1.100", net_port=5000)
-    assert result["status"] == "error"
-    assert "connection refused" in result["message"]
-
-
-# --- open (udp) ---
-
-
-@patch("carrot_mcp_io.server.socket.socket")
-def test_open_udp_success(mock_socket_cls):
-    mock_sock = MagicMock()
-    mock_sock.recvfrom.return_value = (b"", None)
-    mock_socket_cls.return_value = mock_sock
-    result = open("device1", transport="udp", host="192.168.1.100", net_port=5000)
-    assert result["status"] == "ok"
-    assert result["port"] == "device1"
-    assert result["transport"] == "udp"
-    assert "device1" in _channels
-
-
-def test_open_udp_missing_host():
-    result = open("device1", transport="udp", net_port=5000)
-    assert result["status"] == "error"
-    assert "host is required" in result["message"]
-
-
-def test_open_udp_missing_port():
-    result = open("device1", transport="udp", host="192.168.1.100")
-    assert result["status"] == "error"
-    assert "net_port is required" in result["message"]
-
-
-def test_open_invalid_transport():
-    result = open("device1", transport="invalid")
-    assert result["status"] == "error"
-    assert "Unknown transport" in result["message"]
-
-
-# --- close ---
-
-
-def test_close_success():
-    ch = _make_mock_channel("COM3")
-    result = close("COM3")
-    assert result["status"] == "ok"
-    assert result["port"] == "COM3"
-    assert "COM3" not in _channels
-    ch._transport._ser.close.assert_called()
-
-
-def test_close_not_open():
-    result = close("COM99")
-    assert result["status"] == "error"
-    assert "not open" in result["message"]
-
-
-def test_close_exception_in_close():
-    ch = _make_mock_channel("COM3")
-    ch._transport._ser.close.side_effect = Exception("close failed")
-    result = close("COM3")
-    assert result["status"] == "ok"
-    assert "COM3" not in _channels
-
-
-def test_close_removes_logger():
-    _make_mock_channel("COM3")
-    close("COM3")
-    assert "COM3" not in _loggers
-
-
-# --- read ---
-
-
-def test_read_success():
-    ch = _make_mock_channel("COM3")
-    ch._rx.append(b"\x48\x65\x6c\x6c\x6f")
-    result = read("COM3", timeout=0)
-    assert result["status"] == "ok"
-    assert result["data"] == "48656C6C6F"
-    assert result["length"] == 5
-
-
-def test_read_empty():
-    _make_mock_channel("COM3")
-    result = read("COM3", timeout=0)
-    assert result["status"] == "ok"
-    assert result["length"] == 0
-
-
-def test_read_fmt_hex():
-    ch = _make_mock_channel("COM3")
-    ch._rx.append(b"\x01\x02")
-    result = read("COM3", fmt="hex", timeout=0)
-    assert result["data"] == "0102"
-
-
-def test_read_fmt_ascii():
-    ch = _make_mock_channel("COM3")
-    ch._rx.append(b"AB")
-    result = read("COM3", fmt="ascii", timeout=0)
-    assert result["data"] == "AB"
-
-
-def test_read_with_timeout_override():
-    ch = _make_mock_channel("COM3")
-    ch._rx.append(b"\x01")
-    result = read("COM3", timeout=0)
-    assert result["status"] == "ok"
-
-
-def test_read_not_open():
-    result = read("COM99")
-    assert result["status"] == "error"
-
-
-def test_read_not_open_after_close():
-    _make_mock_channel("COM3")
-    _channels.pop("COM3")
-    result = read("COM3")
-    assert result["status"] == "error"
-    assert "not open" in result["message"]
-
-
-# --- recv ---
-
-
-def test_recv_success():
-    ch = _make_mock_channel("COM3")
-    ch._rx.append(b"\x01\x02\x03")
-    result = recv("COM3")
-    assert result["status"] == "ok"
-    assert result["data"] == "010203"
-    assert result["length"] == 3
-
-
-def test_recv_empty_buffer():
-    _make_mock_channel("COM3")
-    result = recv("COM3")
-    assert result["status"] == "ok"
-    assert result["length"] == 0
-
-
-def test_recv_with_size():
-    ch = _make_mock_channel("COM3")
-    ch._rx.append(b"\x01\x02\x03")
-    result = recv("COM3", size=2)
-    assert result["status"] == "ok"
-    assert result["length"] == 2
-
-
-def test_recv_fmt_hex():
-    ch = _make_mock_channel("COM3")
-    ch._rx.append(b"\x41\x42")
-    result = recv("COM3", fmt="hex")
-    assert result["data"] == "4142"
-
-
-def test_recv_not_open():
-    result = recv("COM99")
-    assert result["status"] == "error"
-
-
-def test_recv_not_open_after_close():
-    _make_mock_channel("COM3")
-    _channels.pop("COM3")
-    result = recv("COM3")
-    assert result["status"] == "error"
-    assert "not open" in result["message"]
-
-
-# --- write ---
-
-
-def test_write_hex():
-    ch = _make_mock_channel("COM3")
-    ch._transport._ser.write.return_value = 5
-    result = write("COM3", hex="48656C6C6F")
-    assert result["status"] == "ok"
-    assert result["bytes_written"] == 5
-    ch._transport._ser.write.assert_called_once_with(b"Hello")
-
-
-def test_write_ascii():
-    ch = _make_mock_channel("COM3")
-    ch._transport._ser.write.return_value = 5
-    result = write("COM3", ascii="Hello")
-    assert result["status"] == "ok"
-    assert result["bytes_written"] == 5
-    ch._transport._ser.write.assert_called_once_with(b"Hello")
-
-
-def test_write_ascii_with_escape():
-    ch = _make_mock_channel("COM3")
-    ch._transport._ser.write.return_value = 6
-    result = write("COM3", ascii="Hello\\n")
-    assert result["status"] == "ok"
-    ch._transport._ser.write.assert_called_once_with(b"Hello\n")
-
-
-def test_write_ascii_hex_escape():
-    ch = _make_mock_channel("COM3")
-    ch._transport._ser.write.return_value = 1
-    result = write("COM3", ascii="\\x41")
-    assert result["status"] == "ok"
-    ch._transport._ser.write.assert_called_once_with(b"A")
-
-
-def test_write_both_params():
-    _make_mock_channel("COM3")
-    result = write("COM3", hex="41", ascii="A")
-    assert result["status"] == "error"
-    assert "only one" in result["message"]
-
-
-def test_write_no_params():
-    _make_mock_channel("COM3")
-    result = write("COM3")
-    assert result["status"] == "error"
-    assert "Provide" in result["message"]
-
-
-def test_write_invalid_hex():
-    _make_mock_channel("COM3")
-    result = write("COM3", hex="ZZZZ")
-    assert result["status"] == "error"
-    assert "Invalid hex" in result["message"]
-
-
-def test_write_not_open():
-    result = write("COM99", hex="41")
-    assert result["status"] == "error"
-
-
-def test_write_timeout():
-    ch = _make_mock_channel("COM3")
-    ch._transport._ser.write.side_effect = TimeoutError("timeout")
-    result = write("COM3", hex="41")
-    assert result["status"] == "error"
-    assert "timed out" in result["message"]
-
-
-def test_write_exception():
-    ch = _make_mock_channel("COM3")
-    ch._transport._ser.write.side_effect = Exception("write failed")
-    result = write("COM3", hex="41")
-    assert result["status"] == "error"
-    assert "COM3" not in _channels
-
-
-# --- script ---
-
-
-def test_script_write_only():
-    ch = _make_mock_channel("COM3")
-    ch._transport._ser.write.return_value = 2
-    steps = [{"op": "write", "data": "AA BB"}]
-    result = script("COM3", steps)
-    assert len(result) == 1
-    assert result[0]["status"] == "ok"
-    assert result[0]["bytes_written"] == 2
-    ch._transport._ser.write.assert_called_with(b"\xaa\xbb")
-
-
-def test_script_wait():
-    _make_mock_channel("COM3")
-    steps = [{"op": "wait", "ms": 10}]
-    result = script("COM3", steps)
-    assert len(result) == 1
-    assert result[0]["status"] == "ok"
-    assert result[0]["ms"] == 10
-
-
-def test_script_flush():
-    ch = _make_mock_channel("COM3")
+@pytest.mark.asyncio
+async def test_recv_data():
+    dev = _register_mock("COM3")
+    dev.push_rx(b"\x10\x20\x30")
+
+    # Initial read pulls from mock into fifo
+    await read(port="COM3", size=1)
+    res = await recv(port="COM3", fmt="hex")
+    assert res["status"] == "ok"
+    assert res["data"] == "2030"
+    assert res["length"] == 2
+
+
+@pytest.mark.asyncio
+async def test_recv_empty():
+    _register_mock("COM3")
+    res = await recv(port="COM3", fmt="hex")
+    assert res["status"] == "ok"
+    assert res["length"] == 0
+    assert res["data"] == ""
+
+
+@pytest.mark.asyncio
+async def test_recv_with_size():
+    dev = _register_mock("COM3")
+    dev.push_rx(b"\x01\x02\x03\x04")
+    await read(port="COM3", size=1)
+
+    res = await recv(port="COM3", size=2, fmt="hex")
+    assert res["status"] == "ok"
+    assert res["length"] == 2
+    assert res["data"] == "0203"
+
+
+@pytest.mark.asyncio
+async def test_recv_fmt_ascii():
+    dev = _register_mock("COM3")
+    dev.push_rx(b"XABC")
+    await read(port="COM3", size=1)
+
+    res = await recv(port="COM3", fmt="ascii")
+    assert res["status"] == "ok"
+    assert res["data"] == "ABC"
+
+
+@pytest.mark.asyncio
+async def test_recv_not_open():
+    res = await recv(port="NONEXISTENT")
+    assert res["status"] == "error"
+    assert "not open" in res["message"]
+
+
+@pytest.mark.asyncio
+async def test_recv_not_open_after_close():
+    _register_mock("COM3")
+    await close(port="COM3")
+    res = await recv(port="COM3")
+    assert res["status"] == "error"
+
+
+# ==============================================================================
+# 7. query (Atomic Request-Response)
+# ==============================================================================
+
+
+@pytest.mark.asyncio
+async def test_query_ascii_until():
+    dev = _register_mock("COM3")
+    dev.add_auto_reply(b"*IDN?\n", b"TEKTRONIX,4000\n")
+
+    res = await query(port="COM3", ascii="*IDN?\\n", until="\\n", fmt="ascii")
+    assert res["status"] == "ok"
+    assert res["data"] == "TEKTRONIX,4000\n"
+
+
+@pytest.mark.asyncio
+async def test_query_hex_delay():
+    dev = _register_mock("COM3")
+    dev.add_auto_reply(b"\x01\x03", b"\x01\x03\x02\x00\x0A")
+
+    res = await query(port="COM3", hex="0103", delay=0.005, fmt="hex")
+    assert res["status"] == "ok"
+    assert res["data"] == "010302000A"
+
+
+@pytest.mark.asyncio
+async def test_query_not_open():
+    res = await query(port="NONEXISTENT", ascii="*IDN?\n")
+    assert res["status"] == "error"
+    assert "not open" in res["message"]
+
+
+# ==============================================================================
+# 8. history
+# ==============================================================================
+
+
+@pytest.mark.asyncio
+async def test_history():
+    dev = _register_mock("COM3")
+    await write(port="COM3", hex="A1B2")
+    dev.push_rx(b"\xC3\xD4")
+    await read(port="COM3", size=2)
+
+    res = await history(port="COM3", limit=10)
+    assert res["status"] == "ok"
+    assert len(res["entries"]) >= 2
+    assert res["entries"][0]["op"] == "write"
+    assert res["entries"][0]["data"] == "A1B2"
+    assert res["entries"][1]["op"] == "read"
+    assert res["entries"][1]["data"] == "C3D4"
+
+
+@pytest.mark.asyncio
+async def test_history_not_open():
+    res = await history(port="NO_PORT")
+    assert res["status"] == "error"
+    assert "not open" in res["message"]
+
+
+@pytest.mark.asyncio
+async def test_history_limit():
+    dev = _register_mock("COM3")
+    for i in range(5):
+        await write(port="COM3", hex=f"{i:02X}")
+    res = await history(port="COM3", limit=3)
+    assert res["status"] == "ok"
+    assert len(res["entries"]) == 3
+
+
+# ==============================================================================
+# 9. script
+# ==============================================================================
+
+
+@pytest.mark.asyncio
+async def test_script_write_only():
+    dev = _register_mock("COM3")
+    steps = [{"op": "write", "data": "AABB"}]
+    res = await script(port="COM3", steps=steps, fmt="hex")
+    assert len(res) == 1
+    assert res[0]["status"] == "ok"
+    assert res[0]["bytes_written"] == 2
+    assert dev.tx_history[-1] == b"\xAA\xBB"
+
+
+@pytest.mark.asyncio
+async def test_script_wait():
+    _register_mock("COM3")
+    steps = [{"op": "wait", "ms": 5}]
+    res = await script(port="COM3", steps=steps)
+    assert len(res) == 1
+    assert res[0]["status"] == "ok"
+    assert res[0]["ms"] == 5
+
+
+@pytest.mark.asyncio
+async def test_script_flush():
+    dev = _register_mock("COM3")
+    dev.push_rx(b"12345")
     steps = [{"op": "flush"}]
-    result = script("COM3", steps)
-    assert len(result) == 1
-    assert result[0]["status"] == "ok"
-    ch._transport._ser.reset_input_buffer.assert_called_once()
-    ch._transport._ser.reset_output_buffer.assert_called_once()
+    res = await script(port="COM3", steps=steps)
+    assert len(res) == 1
+    assert res[0]["status"] == "ok"
 
 
-def test_script_read():
-    ch = _make_mock_channel("COM3")
-    ch._rx.append(b"\xAA\xBB")
+@pytest.mark.asyncio
+async def test_script_read():
+    dev = _register_mock("COM3")
+    dev.push_rx(b"\xAA\xBB")
     steps = [{"op": "read", "size": 2, "timeout": 0.5}]
-    result = script("COM3", steps)
-    assert len(result) == 1
-    assert result[0]["status"] == "ok"
-    assert result[0]["data"] == "AABB"
-    assert result[0]["length"] == 2
+    res = await script(port="COM3", steps=steps, fmt="hex")
+    assert len(res) == 1
+    assert res[0]["status"] == "ok"
+    assert res[0]["data"] == "AABB"
+    assert res[0]["length"] == 2
 
 
-def test_script_read_with_match():
-    ch = _make_mock_channel("COM3")
-    ch._rx.append(b"\xAA\xBB")
-    steps = [{"op": "read", "size": 2, "timeout": 0.5, "expect": "AABB"}]
-    result = script("COM3", steps)
-    assert result[0]["matched"] is True
+@pytest.mark.asyncio
+async def test_script_read_with_match():
+    dev = _register_mock("COM3")
+    dev.push_rx(b"\xAA\xBB")
+    steps = [{"op": "read", "size": 2, "expect": "AABB"}]
+    res = await script(port="COM3", steps=steps, fmt="hex")
+    assert res[0]["matched"] is True
 
 
-def test_script_read_no_match():
-    ch = _make_mock_channel("COM3")
-    ch._rx.append(b"\xAA\xBB")
-    steps = [{"op": "read", "size": 2, "timeout": 0.5, "expect": "CCDD"}]
-    result = script("COM3", steps)
-    assert result[0]["matched"] is False
-    assert result[0]["expected"] == "CCDD"
-    assert result[0]["status"] == "error"
+@pytest.mark.asyncio
+async def test_script_read_no_match():
+    dev = _register_mock("COM3")
+    dev.push_rx(b"\xAA\xBB")
+    steps = [{"op": "read", "size": 2, "expect": "CCDD", "on_mismatch": "stop"}]
+    res = await script(port="COM3", steps=steps, fmt="hex")
+    assert res[0]["matched"] is False
+    assert res[0]["status"] == "error"
+    assert res[0]["expected"] == "CCDD"
 
 
-def test_script_read_mismatch_stops():
-    ch = _make_mock_channel("COM3")
-    ch._rx.append(b"\xAA\xBB")
-    ch._transport._ser.write.return_value = 1
+@pytest.mark.asyncio
+async def test_script_read_mismatch_stops():
+    dev = _register_mock("COM3")
+    dev.push_rx(b"\xAA\xBB")
     steps = [
-        {"op": "write", "data": "AA"},
-        {"op": "read", "size": 2, "timeout": 0.5, "expect": "CCDD", "on_mismatch": "stop"},
-        {"op": "wait", "ms": 10},
+        {"op": "read", "size": 2, "expect": "CCDD", "on_mismatch": "stop"},
+        {"op": "write", "data": "11"},
     ]
-    result = script("COM3", steps)
-    assert len(result) == 2
-    assert result[0]["status"] == "ok"
-    assert result[1]["status"] == "error"
-    assert result[1]["matched"] is False
+    res = await script(port="COM3", steps=steps, fmt="hex")
+    assert len(res) == 1
+    assert res[0]["status"] == "error"
+    assert res[0]["matched"] is False
 
 
-def test_script_read_mismatch_continues():
-    ch = _make_mock_channel("COM3")
-    ch._rx.append(b"\xAA\xBB")
-    ch._transport._ser.write.return_value = 1
+@pytest.mark.asyncio
+async def test_script_read_mismatch_continues():
+    dev = _register_mock("COM3")
+    dev.push_rx(b"\xAA\xBB")
     steps = [
-        {"op": "read", "size": 2, "timeout": 0.5, "expect": "CCDD", "on_mismatch": "continue"},
-        {"op": "write", "data": "AA"},
+        {"op": "read", "size": 2, "expect": "CCDD", "on_mismatch": "continue"},
+        {"op": "write", "data": "11"},
     ]
-    result = script("COM3", steps)
-    assert len(result) == 2
-    assert result[0]["matched"] is False
-    assert result[0]["status"] == "ok"
-    assert result[1]["status"] == "ok"
+    res = await script(port="COM3", steps=steps, fmt="hex")
+    assert len(res) == 2
+    assert res[0]["matched"] is False
+    assert res[0]["status"] == "ok"
+    assert res[1]["status"] == "ok"
 
 
-def test_script_multi_steps():
-    ch = _make_mock_channel("COM3")
-    ch._transport._ser.write.return_value = 1
-    ch._rx.append(b"\xBB")
+@pytest.mark.asyncio
+async def test_script_multi_steps():
+    dev = _register_mock("COM3")
+    dev.push_rx(b"\xBB")
     steps = [
         {"op": "write", "data": "AA"},
-        {"op": "wait", "ms": 10},
+        {"op": "wait", "ms": 5},
         {"op": "read", "size": 1, "timeout": 1.0},
     ]
-    result = script("COM3", steps)
-    assert len(result) == 3
-    assert result[0]["op"] == "write"
-    assert result[1]["op"] == "wait"
-    assert result[2]["op"] == "read"
-    assert result[2]["data"] == "BB"
+    res = await script(port="COM3", steps=steps, fmt="hex")
+    assert len(res) == 3
+    assert res[0]["op"] == "write"
+    assert res[1]["op"] == "wait"
+    assert res[2]["op"] == "read"
+    assert res[2]["data"] == "BB"
 
 
-def test_script_exception_stops():
-    ch = _make_mock_channel("COM3")
-    ch._transport._ser.write.side_effect = Exception("write failed")
-    steps = [
-        {"op": "write", "data": "AA"},
-        {"op": "wait", "ms": 10},
-    ]
-    result = script("COM3", steps)
-    assert len(result) == 1
-    assert result[0]["status"] == "error"
-    assert "COM3" not in _channels
+@pytest.mark.asyncio
+async def test_script_exception_stops():
+    dev = _register_mock("COM3")
+    with patch.object(dev, "write", side_effect=Exception("write failed")):
+        steps = [
+            {"op": "write", "data": "AA"},
+            {"op": "wait", "ms": 10},
+        ]
+        res = await script(port="COM3", steps=steps, fmt="hex")
+        assert len(res) == 1
+        assert res[0]["status"] == "error"
+        assert "COM3" not in _devices
 
 
-def test_script_ascii_fmt():
-    ch = _make_mock_channel("COM3")
-    ch._transport._ser.write.return_value = 5
+@pytest.mark.asyncio
+async def test_script_ascii_fmt():
+    dev = _register_mock("COM3")
     steps = [{"op": "write", "data": "Hello"}]
-    result = script("COM3", steps, fmt="ascii")
-    assert result[0]["status"] == "ok"
-    ch._transport._ser.write.assert_called_with(b"Hello")
+    res = await script(port="COM3", steps=steps, fmt="ascii")
+    assert res[0]["status"] == "ok"
+    assert dev.tx_history[-1] == b"Hello"
 
 
-def test_script_empty_steps():
-    _make_mock_channel("COM3")
-    result = script("COM3", [])
-    assert result == []
+@pytest.mark.asyncio
+async def test_script_empty_steps():
+    _register_mock("COM3")
+    res = await script(port="COM3", steps=[])
+    assert res == []
 
 
-def test_script_unknown_op():
-    _make_mock_channel("COM3")
-    steps = [{"op": "unknown"}]
-    result = script("COM3", steps)
-    assert result[0]["status"] == "error"
-    assert "Unknown op" in result[0]["message"]
+@pytest.mark.asyncio
+async def test_script_unknown_op():
+    _register_mock("COM3")
+    steps = [{"op": "unknown_op"}]
+    res = await script(port="COM3", steps=steps)
+    assert res[0]["status"] == "error"
+    assert "Unknown op" in res[0]["message"]
 
 
-# --- history ---
+@pytest.mark.asyncio
+async def test_script_not_open():
+    res = await script(port="NOT_OPEN", steps=[{"op": "flush"}])
+    assert len(res) == 1
+    assert res[0]["status"] == "error"
 
 
-def test_history_success():
-    ch = _make_mock_channel("COM3")
-    logger = _loggers["COM3"]
-    logger.on_event(type('Event', (), {'ts': 0, 'op': 'write', 'data': b'\x01\x02', 'length': 2, 'pending': 0, 'to_dict': lambda self: {'ts': 0, 'op': 'write', 'data': '0102', 'length': 2, 'pending': 0}})())
-    logger.on_event(type('Event', (), {'ts': 0, 'op': 'recv', 'data': b'\x03\x04', 'length': 2, 'pending': 0, 'to_dict': lambda self: {'ts': 0, 'op': 'recv', 'data': '0304', 'length': 2, 'pending': 0}})())
-    result = history("COM3")
-    assert result["status"] == "ok"
-    assert len(result["entries"]) == 2
-    assert result["entries"][0]["op"] == "write"
-    assert result["entries"][1]["op"] == "recv"
-
-
-def test_history_not_open():
-    result = history("COM99")
-    assert result["status"] == "error"
-    assert "not open" in result["message"]
-
-
-def test_history_limit():
-    ch = _make_mock_channel("COM3")
-    logger = _loggers["COM3"]
-    for i in range(10):
-        logger.on_event(type('Event', (), {'ts': 0, 'op': 'recv', 'data': bytes([i]), 'length': 1, 'pending': 0, 'to_dict': lambda self, i=i: {'ts': 0, 'op': 'recv', 'data': bytes([i]).hex().upper(), 'length': 1, 'pending': 0}})())
-    result = history("COM3", limit=5)
-    assert result["status"] == "ok"
-    assert len(result["entries"]) == 5
-
-
-# --- _shutdown_all ---
+# ==============================================================================
+# 10. Shutdown Safety
+# ==============================================================================
 
 
 def test_shutdown_all():
-    ch1 = _make_mock_channel("COM3")
-    ch2 = _make_mock_channel("COM5")
+    dev1 = _register_mock("COM3")
+    dev2 = _register_mock("COM4")
     _shutdown_all()
-    assert len(_channels) == 0
-    assert len(_loggers) == 0
-    ch1._transport._ser.close.assert_called()
-    ch2._transport._ser.close.assert_called()
+    assert len(_devices) == 0
+    assert not dev1.is_open
+    assert not dev2.is_open
+
+
+def test_shutdown_all_with_handles():
+    dev = _register_mock("COM3")
+    dev._serial = MagicMock()
+    dev._writer = MagicMock()
+    dev._sock = MagicMock()
+    _shutdown_all()
+    assert dev._serial.close.called
+    assert dev._writer.close.called
+    assert dev._sock.close.called
+    assert len(_devices) == 0
 
 
 def test_shutdown_all_empty():
     _shutdown_all()  # should not raise
 
 
-# --- _cleanup_channel ---
+# ==============================================================================
+# 11. Additional Edge Cases & main() Coverage
+# ==============================================================================
 
 
-def test_cleanup_channel():
-    _make_mock_channel("COM3")
-    _cleanup_channel("COM3")
-    assert "COM3" not in _channels
-    assert "COM3" not in _loggers
+@pytest.mark.asyncio
+async def test_open_url_direct():
+    mock_dev = MockTransport()
+    with patch("cio.connect", return_value=mock_dev) as mock_conn:
+        res = await open(port="COM3", url="serial://COM3?baud=9600")
+        assert res["status"] == "ok"
+        mock_conn.assert_called_once()
+        assert mock_conn.call_args[0][0] == "serial://COM3?baud=9600"
 
 
-def test_cleanup_channel_not_exists():
-    _cleanup_channel("COM99")  # should not raise
+@pytest.mark.asyncio
+async def test_read_until_timeout():
+    dev = _register_mock("COM3")
+    from cio.core.exceptions import ReadTimeoutError
+    with patch.object(dev, "read_until", side_effect=ReadTimeoutError("timeout")):
+        res = await read(port="COM3", until="\\n")
+        assert res["status"] == "error"
+        assert "Read timed out" in res["message"]
+
+
+@pytest.mark.asyncio
+async def test_read_exception():
+    dev = _register_mock("COM3")
+    with patch.object(dev, "read", side_effect=Exception("read fatal")):
+        res = await read(port="COM3")
+        assert res["status"] == "error"
+        assert "COM3" not in _devices
+
+
+@pytest.mark.asyncio
+async def test_recv_with_serial_in_waiting():
+    dev = _register_mock("COM3")
+    fake_ser = MagicMock()
+    fake_ser.in_waiting = 2
+    dev._serial = fake_ser
+    dev.push_rx(b"12")
+    res = await recv(port="COM3")
+    assert res["status"] == "ok"
+
+
+@pytest.mark.asyncio
+async def test_recv_exception():
+    dev = _register_mock("COM3")
+    with patch.object(dev.fifo, "read", side_effect=Exception("fifo fatal")):
+        res = await recv(port="COM3")
+        assert res["status"] == "error"
+        assert "COM3" not in _devices
+
+
+@pytest.mark.asyncio
+async def test_script_query_step():
+    dev = _register_mock("COM3")
+    dev.add_auto_reply(b"*IDN?\n", b"TEK\n")
+    steps = [
+        {"op": "query", "ascii": "*IDN?\\n", "until": "\\n", "expect": "TEK\n"}
+    ]
+    res = await script(port="COM3", steps=steps, fmt="ascii")
+    assert len(res) == 1
+    assert res[0]["status"] == "ok"
+    assert res[0]["matched"] is True
+
+
+@pytest.mark.asyncio
+async def test_script_query_step_mismatch():
+    dev = _register_mock("COM3")
+    dev.add_auto_reply(b"*IDN?\n", b"TEK\n")
+    steps = [
+        {"op": "query", "ascii": "*IDN?\\n", "until": "\\n", "expect": "WRONG", "on_mismatch": "stop"}
+    ]
+    res = await script(port="COM3", steps=steps, fmt="ascii")
+    assert len(res) == 1
+    assert res[0]["status"] == "error"
+    assert res[0]["matched"] is False
+
+
+@pytest.mark.asyncio
+async def test_script_query_step_failure():
+    _register_mock("COM3")
+    with patch("carrot_mcp_io.server.write", return_value={"status": "error", "message": "fail"}):
+        steps = [{"op": "query", "ascii": "test"}]
+        res = await script(port="COM3", steps=steps)
+        assert res[0]["status"] == "error"
+
+
+@pytest.mark.asyncio
+async def test_script_write_step_failure():
+    _register_mock("COM3")
+    with patch("carrot_mcp_io.server.write", return_value={"status": "error", "message": "write err"}):
+        steps = [{"op": "write", "data": "11"}]
+        res = await script(port="COM3", steps=steps)
+        assert res[0]["status"] == "error"
+
+
+@pytest.mark.asyncio
+async def test_script_read_step_failure():
+    _register_mock("COM3")
+    with patch("carrot_mcp_io.server.read", return_value={"status": "error", "message": "read err"}):
+        steps = [{"op": "read", "size": 1}]
+        res = await script(port="COM3", steps=steps)
+        assert res[0]["status"] == "error"
+
+
+def test_main():
+    from carrot_mcp_io.server import main
+    with patch("fastmcp.FastMCP.run") as mock_run, patch("builtins.print"):
+        main()
+        assert mock_run.called
+

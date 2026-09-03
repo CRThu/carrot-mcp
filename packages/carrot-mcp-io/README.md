@@ -1,20 +1,21 @@
 # carrot-mcp-io
 
-Carrot MCP IO Server - serial, TCP, UDP transport wrapper for hardware and network communication.
+Carrot MCP IO Server - High-performance async serial, TCP, and UDP transport server for hardware and network communication, powered by the `carrot-io` engine.
 
 ## Tools
 
 | Tool | Description |
 |------|-------------|
-| `version` | Get server version info |
-| `list_transports` | List available transport types and serial ports |
-| `open` | Open a connection (serial, tcp, udp) |
-| `close` | Close a connection |
-| `read` | Blocking read with timeout |
-| `recv` | Non-blocking read from buffer |
-| `write` | Buffered write (hex or ascii with escape support) |
-| `script` | Execute a sequence of I/O operations (write/read/wait/flush) |
-| `history` | Get operation history for a connection |
+| `version` | Get server version and carrot-io engine info |
+| `list_transports` | List available transport types and system serial ports |
+| `open` | Open a physical serial or network connection (serial, tcp, udp) |
+| `close` | Close an open connection |
+| `read` | Read data with physical framing options (default available, `until` delimiter, `exact` fixed-length) |
+| `recv` | Non-blocking read directly from buffer |
+| `write` | Send raw bytes (hex or ascii with escape support) |
+| `query` | Atomic Request-Response (write command, optional delay, read response until delimiter or timeout) |
+| `script` | Execute a sequence of I/O operations (write/read/query/wait/flush) |
+| `history` | Get structured TX/RX communication and timing history |
 
 ## Transports
 
@@ -53,86 +54,78 @@ Carrot MCP IO Server - serial, TCP, UDP transport wrapper for hardware and netwo
 }
 ```
 
-## Examples
+## Physical Stream Framing (Delimiter & Fixed Length)
 
-```bash
-# List available transports
-uvx carrot-mcp-io@latest
+In real-world embedded/hardware communication, raw stream bytes require clear framing boundaries:
 
-# MCP config
-{
-  "carrot-io": {
-    "command": "uvx",
-    "args": ["carrot-mcp-io@latest"]
-  }
-}
-```
+1. **Delimiter Truncation (`until`)**: Reads until a line break or delimiter string arrives (e.g. `\n`, `\r\n` for SCPI instruments or AT commands).
+   ```json
+   {
+     "read": {
+       "port": "COM3",
+       "until": "\n",
+       "fmt": "ascii"
+     }
+   }
+   ```
+2. **Fixed Length (`exact=True`)**: Waits until exactly `size` bytes arrive from the hardware before returning (for fixed sensor telemetry blocks).
+   ```json
+   {
+     "read": {
+       "port": "COM3",
+       "size": 32,
+       "exact": true,
+       "fmt": "hex"
+     }
+   }
+   ```
+3. **Atomic Request-Response (`query`)**: Writes command, waits optional physical `delay` seconds, and reads response:
+   ```json
+   {
+     "query": {
+       "port": "COM3",
+       "ascii": "*IDN?\n",
+       "until": "\n",
+       "fmt": "ascii"
+     }
+   }
+   ```
 
-## Buffer Behavior (Backpressure)
+## Buffer & Concurrency Behavior
 
-- **RX buffer**: when full, the poll thread stops reading from hardware/network. Data stays in the OS buffer until the consumer frees space. No data is silently dropped.
-- **TX buffer**: when full, `write()` blocks until the poll thread drains enough space. If `write_timeout` expires, a `TimeoutError` is raised.
-- Buffer size is configurable via the `buffer_size` parameter on `open` (default 1MB).
+- Powered by `carrot-io`'s pure async `FifoBuffer` ring buffer, zero-copy reads, and hot-path memory logging.
+- Concurrency-safe: non-blocking coroutines with read/write locks, no background thread polling or GIL lock contention.
+- Full process lifecycle safety: automatic cleanup on server termination and `atexit` fallback to prevent OS COM port deadlocks.
 
 ## Return Format
 
-All tools return dict with `{"status": "ok"|"error", ...}`.
+All tools return a dict with `{"status": "ok"|"error", ...}`.
 
-- `read`/`recv` returns `data` in the specified format (default "hex", uppercase e.g. `"48656C6C6F"`)
-- `read`/`recv` with `fmt="ascii"` returns escaped string (e.g. `"Hello\nWorld"`)
-- `write` supports `hex` or `ascii` input, ascii supports escape sequences (`\n`, `\x00`)
-- `script` executes a sequence of operations, each step returns its result
+- `read`/`recv`/`query` return `data` in the specified format (default `"hex"`, uppercase e.g. `"48656C6C6F"`)
+- `read`/`recv`/`query` with `fmt="ascii"` return decoded string (e.g. `"Hello\nWorld"`)
+- `write`/`query` support `hex` or `ascii` input, ascii supports escape sequences (`\n`, `\x00`, etc.)
+- `script` executes a sequence of operations and returns a list of step results
 
 ### Script Example
 
-All read params are optional with defaults: `size=256`, `timeout=1.0`, `expect=None`, `on_mismatch="stop"`.
-
 ```json
 [
-  {"op": "write", "data": "AA"},
-  {"op": "wait", "ms": 10},
-  {"op": "write", "data": "BB"},
-  {"op": "read", "size": 1, "timeout": 1.0, "expect": "CC"}
+  {"op": "write", "ascii": "AT+RST\r\n"},
+  {"op": "wait", "ms": 50},
+  {"op": "read", "until": "\n", "expect": "ready\r\n", "fmt": "ascii"},
+  {"op": "query", "ascii": "AT+CSQ\r\n", "until": "\n", "fmt": "ascii"}
 ]
 ```
-
-Minimal read (use defaults):
-
-```json
-[
-  {"op": "write", "data": "AA"},
-  {"op": "read"}
-]
-```
-
-Use `fmt="ascii"` for ASCII mode:
-
-```json
-[
-  {"op": "write", "data": "Hello"},
-  {"op": "read", "size": 10}
-]
-```
-
-Note: `expect` with default `on_mismatch="stop"` will stop script on mismatch. Use `on_mismatch="continue"` to only check without stopping.
 
 ### Script Return Format
 
 Each step result contains:
-- `op`: Operation type ("write"|"read"|"wait"|"flush")
+- `op`: Operation type (`"write"` | `"read"` | `"query"` | `"wait"` | `"flush"`)
 - `step`: Step index (0-based)
-- `status`: "ok" or "error"
+- `status`: `"ok"` or `"error"`
 
 Additional fields by op:
-- write: `{bytes_written}`
-- read: `{data, length}` + `{matched, expected}` if expect provided
-- wait: `{ms}`
+- `write`: `{bytes_written}`
+- `read`/`query`: `{data, length}` + `{matched, expected}` if `expect` is provided
+- `wait`: `{ms}`
 - On error: `{message}`
-
-Example:
-```json
-[
-  {"op": "write", "step": 0, "status": "ok", "bytes_written": 2},
-  {"op": "read", "step": 1, "status": "ok", "data": "AABB", "length": 2, "matched": true}
-]
-```
