@@ -990,6 +990,131 @@ async def test_script_read_step_failure():
         assert res[0]["status"] == "error"
 
 
+class MockPacketTransport:
+    """In-memory mock packet transport simulating UdpTransport / AsyncPacketTransport."""
+
+    def __init__(self, address: str = "udp_test") -> None:
+        self.address = address
+        self._is_open = True
+        self._async_queue: asyncio.Queue[bytes] = asyncio.Queue()
+        self.packet_queue = MagicMock()
+        self.packet_queue.__len__.return_value = 0
+        self.packet_queue.get.return_value = None
+
+    @property
+    def is_open(self) -> bool:
+        return self._is_open
+
+    async def open(self) -> None:
+        self._is_open = True
+
+    async def close(self) -> None:
+        self._is_open = False
+
+    async def write(self, data: bytes, timeout: float | None = None) -> int:
+        return len(data)
+
+    async def read(self, nbytes: int = -1, timeout: float | None = None) -> bytes:
+        from cio.core.exceptions import ReadTimeoutError
+        try:
+            return self._async_queue.get_nowait()
+        except asyncio.QueueEmpty:
+            raise ReadTimeoutError("Read operation timed out")
+
+
+def _register_mock_packet(port: str = "udp_test") -> MockPacketTransport:
+    dev = MockPacketTransport(address=port)
+    _devices[port] = dev  # type: ignore[assignment]
+    _configs[port] = {
+        "transport": "udp",
+        "read_timeout": 1.0,
+        "write_timeout": 1.0,
+    }
+    return dev
+
+
+@pytest.mark.asyncio
+async def test_recv_udp_empty():
+    _register_mock_packet("udp_test")
+    res = await recv(port="udp_test")
+    assert res["status"] == "ok"
+    assert res["length"] == 0
+    assert res["data"] == ""
+    assert "udp_test" in _devices
+
+
+@pytest.mark.asyncio
+async def test_recv_udp_with_data():
+    dev = _register_mock_packet("udp_test")
+    dev._async_queue.put_nowait(b"\x55\xaa")
+    res = await recv(port="udp_test", fmt="hex")
+    assert res["status"] == "ok"
+    assert res["length"] == 2
+    assert res["data"] == "55AA"
+    assert "udp_test" in _devices
+
+
+@pytest.mark.asyncio
+async def test_recv_udp_with_size():
+    dev = _register_mock_packet("udp_test")
+    dev._async_queue.put_nowait(b"\x01\x02\x03\x04")
+    res = await recv(port="udp_test", size=2, fmt="hex")
+    assert res["status"] == "ok"
+    assert res["length"] == 2
+    assert res["data"] == "0102"
+
+
+@pytest.mark.asyncio
+async def test_recv_udp_packet_queue():
+    dev = _register_mock_packet("udp_test")
+    dev.packet_queue.__len__.return_value = 1
+    dev.packet_queue.get.return_value = b"\xde\xad"
+    res = await recv(port="udp_test", fmt="hex")
+    assert res["status"] == "ok"
+    assert res["length"] == 2
+    assert res["data"] == "DEAD"
+
+
+@pytest.mark.asyncio
+async def test_read_udp_until_unsupported():
+    _register_mock_packet("udp_test")
+    res = await read(port="udp_test", until="\\n")
+    assert res["status"] == "error"
+    assert "does not support delimiter reading" in res["message"]
+    assert "udp_test" in _devices
+
+
+@pytest.mark.asyncio
+async def test_read_udp_exact_unsupported():
+    _register_mock_packet("udp_test")
+    res = await read(port="udp_test", exact=True)
+    assert res["status"] == "error"
+    assert "does not support exact length reading" in res["message"]
+    assert "udp_test" in _devices
+
+
+@pytest.mark.asyncio
+async def test_script_recv_step():
+    dev = _register_mock_packet("udp_test")
+    dev._async_queue.put_nowait(b"\xaa")
+    steps = [{"op": "recv", "expect": "AA"}]
+    res = await script(port="udp_test", steps=steps, fmt="hex")
+    assert len(res) == 1
+    assert res[0]["status"] == "ok"
+    assert res[0]["matched"] is True
+
+
+@pytest.mark.asyncio
+async def test_script_recv_step_mismatch():
+    dev = _register_mock_packet("udp_test")
+    dev._async_queue.put_nowait(b"\xbb")
+    steps = [{"op": "recv", "expect": "AA", "on_mismatch": "stop"}]
+    res = await script(port="udp_test", steps=steps, fmt="hex")
+    assert len(res) == 1
+    assert res[0]["status"] == "error"
+    assert res[0]["matched"] is False
+
+
 def test_main():
     from carrot_mcp_io.server import main
     with patch("fastmcp.FastMCP.run") as mock_run, patch("builtins.print"):

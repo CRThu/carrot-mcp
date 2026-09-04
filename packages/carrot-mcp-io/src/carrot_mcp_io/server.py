@@ -298,9 +298,21 @@ async def read(
 
     try:
         if until is not None:
+            if not hasattr(dev, "read_until"):
+                transport_name = _configs.get(port, {}).get("transport", "current")
+                return {
+                    "status": "error",
+                    "message": f"{transport_name} transport does not support delimiter reading (until)",
+                }
             raw_delim = _decode(until, "ascii")
             data = await dev.read_until(delimiter=raw_delim, timeout=effective_timeout)
         elif exact:
+            if not hasattr(dev, "read_exact"):
+                transport_name = _configs.get(port, {}).get("transport", "current")
+                return {
+                    "status": "error",
+                    "message": f"{transport_name} transport does not support exact length reading (exact)",
+                }
             data = await dev.read_exact(nbytes=size, timeout=effective_timeout)
         else:
             try:
@@ -335,7 +347,7 @@ async def recv(port: str, size: int | None = None, fmt: Literal["hex", "ascii"] 
         return {"status": "error", "message": f"{port} is not open"}
 
     try:
-        # Non-blocking pull from underlying physical pipe into FifoBuffer
+        # Non-blocking pull from underlying physical pipe into FifoBuffer (Serial)
         if hasattr(dev, "_serial") and dev._serial and getattr(dev._serial, "in_waiting", 0) > 0:
             try:
                 await asyncio.wait_for(dev._fetch_more(), timeout=0.01)
@@ -346,8 +358,23 @@ async def recv(port: str, size: int | None = None, fmt: Literal["hex", "ascii"] 
             avail = len(dev.fifo)
             read_len = avail if size is None else min(size, avail)
             data = dev.fifo.read(read_len)
+        elif hasattr(dev, "packet_queue") and len(dev.packet_queue) > 0:
+            pkt = dev.packet_queue.get()
+            data = pkt or b""
+            if size is not None and size > 0:
+                data = data[:size]
+        elif hasattr(dev, "_async_queue"):
+            try:
+                data = dev._async_queue.get_nowait()
+                if size is not None and size > 0:
+                    data = data[:size]
+            except (asyncio.QueueEmpty, AttributeError):
+                data = b""
         else:
-            data = await dev.read(size or -1, timeout=0.0)
+            try:
+                data = await dev.read(size or -1, timeout=0.001)
+            except (ReadTimeoutError, asyncio.TimeoutError):
+                data = b""
 
         result = _format_result(data, fmt)
         result["status"] = "ok"
@@ -502,6 +529,30 @@ async def _exec_step(dev: AsyncBaseTransport, port: str, step: dict[str, Any], f
                     result["message"] = f"Expect mismatch: expected {expect}"
         return result
 
+    elif op == "recv":
+        size = step.get("size")
+        expect = step.get("expect")
+        on_mismatch = step.get("on_mismatch", "stop")
+
+        r_res = await recv(port=port, size=size, fmt=fmt)
+        if r_res.get("status") != "ok":
+            return {"op": "recv", "status": "error", "message": r_res.get("message", "Recv failed")}
+
+        data_str = r_res.get("data", "")
+        result = {"op": "recv", "status": "ok", "data": data_str, "length": r_res.get("length", 0)}
+        if expect is not None:
+            expected_str = expect.upper() if fmt == "hex" else expect
+            actual_str = data_str.upper() if fmt == "hex" else data_str
+            if actual_str == expected_str:
+                result["matched"] = True
+            else:
+                result["matched"] = False
+                result["expected"] = expect
+                if on_mismatch == "stop":
+                    result["status"] = "error"
+                    result["message"] = f"Expect mismatch: expected {expect}"
+        return result
+
     elif op == "wait":
         ms = step.get("ms", 0)
         await asyncio.sleep(ms / 1000.0)
@@ -525,6 +576,7 @@ async def script(port: str, steps: list[dict[str, Any]], fmt: Literal["hex", "as
         steps: List of operations. Each step is a dict with 'op' field:
             - {"op": "write", "hex"?: str, "ascii"?: str, "data"?: str}
             - {"op": "read", "size"?: int, "until"?: str, "exact"?: bool, "timeout"?: float, "expect"?: str, "on_mismatch"?: "stop"|"continue"}
+            - {"op": "recv", "size"?: int, "expect"?: str, "on_mismatch"?: "stop"|"continue"}
             - {"op": "query", "hex"?: str, "ascii"?: str, "until"?: str, "delay"?: float, "timeout"?: float, "expect"?: str}
             - {"op": "wait", "ms": int}
             - {"op": "flush"}
