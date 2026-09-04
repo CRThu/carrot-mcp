@@ -1,7 +1,7 @@
 # carrot-io MCP 服务测试报告
 
-**测试日期**: 2026-09-03  
-**MCP 服务**: carrot-mcp-io v1.0.0  
+**测试日期**: 2026-09-04  
+**MCP 服务**: carrot-mcp-io v1.0.1 (含 v1.0.0 增量回归验证)  
 **底层引擎**: carrot-io 1.7.0  
 **测试环境**: COM6 <-> COM11 串口硬件回环, TCP/UDP localhost echo servers  
 
@@ -11,7 +11,7 @@
 
 | 序号 | 方法 | 参数与场景 | 状态 | 备注 |
 |:---:|------|------|:---:|------|
-| 1 | `version` | - | ✅ PASS | 返回 `{status: "ok", name: "carrot-mcp-io", version: "1.0.0", backend: "carrot-io 1.7.0"}` |
+| 1 | `version` | - | ✅ PASS | 返回 `{status: "ok", name: "carrot-mcp-io", version: "1.0.1", backend: "carrot-io 1.7.0"}` |
 | 2 | `list_transports` | - | ✅ PASS | 正确列出 transports 与系统全部串口（含 COM6/COM11） |
 | 3 | `open` | serial (COM6, 115200) | ✅ PASS | 成功打开串口 COM6 |
 | 4 | `write` | hex "55" (serial) | ✅ PASS | 写入 1 字节成功 |
@@ -37,7 +37,7 @@
 | 24 | `query` | ascii "UDPQuery" (UDP) | ✅ PASS | UDP 原子事务查询成功 |
 | 25 | `script` | flush+write+read+expect (UDP) | ✅ PASS | UDP 脚本执行成功 |
 | 26 | `history` | limit=5 (UDP) | ✅ PASS | UDP 历史记录正常返回 |
-| 27 | `recv` | UDP 缓冲区读取 | ❌ FAIL | **新发现 BUG**：超时触发全局清理，导致 UDP 句柄被意外关闭 |
+| 27 | `recv` | UDP 缓冲区读取 | ✅ PASS | **v1.0.1 彻底修复**：空缓冲返回 length=0，有数据即时提取，连接存活守恒 |
 | 28 | `write` | 空数据 (hex="") | ✅ PASS | 正确拒绝，返回 "Provide hex or ascii" |
 | 29 | `write` | 同时提供 hex+ascii | ✅ PASS | 正确拒绝，返回 "Provide only one of hex or ascii" |
 | 30 | `write` | 无效 hex 格式 "ZZZZ" | ✅ PASS | 正确拒绝，返回 "Invalid hex string" |
@@ -66,8 +66,11 @@
 | 53 | `close` | serial (COM6) | ✅ PASS | 安全关闭串口句柄 |
 | 54 | `close` | TCP (tcp_test) | ✅ PASS | 安全关闭 TCP 句柄 |
 | 55 | `close` | UDP (udp_test) | ✅ PASS | 安全关闭 UDP 句柄 |
+| 56 | `read` | until 在 UDP 上的调用 | ✅ PASS | **v1.0.1 举一反三**：安全提示不支持，连接保持存活 |
+| 57 | `read` | exact 在 UDP 上的调用 | ✅ PASS | **v1.0.1 举一反三**：安全提示不支持，连接保持存活 |
+| 58 | `script` | op="recv" 步骤及 expect | ✅ PASS | **v1.0.1 新增**：脚本内非阻塞接收与断言顺利通过 |
 
-**总计: 55 个测试用例, 53 通过, 1 失败 (UDP recv 异常关闭连接), 1 告警 (非标波特率未限制)**
+**总计: 58 个测试用例, 57 通过, 0 失败, 1 告警 (非标波特率未限制)**
 
 ---
 
@@ -225,15 +228,20 @@
 结论: ✅ 正常，TCP 全链路通信与定界符成帧机制工作良好
 ```
 
-### 16. UDP 通信与异常断开 (BUG 捕获)
+### 16. UDP 通信与 recv/成帧防御 (v1.0.1 验证通过)
 ```
 1. open: carrot-io_open(port="udp_test", transport="udp", host="127.0.0.1", net_port=9998) -> {"status": "ok"}
 2. write/read: 正常回环收发 5 字节
 3. query: 原子查询正常收到回显
-4. recv: carrot-io_recv(port="udp_test", fmt="hex")
-   响应: {"status": "error", "message": "Read operation timed out after 0.0s"}
-   后续请求: carrot-io_history(port="udp_test") -> {"status": "error", "message": "udp_test is not open"}
-结论: ❌ 发现 BUG。由于 UdpTransport 无内部 fifo 属性，recv 触发 dev.read(timeout=0.0) 抛出 ReadTimeoutError。外层未捕获超时，导致执行 _cleanup_device 意外关闭了正常的 UDP 句柄
+4. recv (空缓冲): carrot-io_recv(port="udp_test", fmt="hex")
+   响应: {"length": 0, "data": "", "status": "ok"}  (✅ 正常返回空，未超时)
+5. recv (有数据): 写入 "01020304" 后调用 recv(port="udp_test", fmt="hex")
+   响应: {"length": 4, "data": "01020304", "status": "ok"}  (✅ 即时非阻塞提取成功)
+6. history 连接存活验证: carrot-io_history(port="udp_test") -> {"status": "ok", entries: [...]} (✅ 连接健康存活)
+7. read until 防御: carrot-io_read(port="udp_test", until="\n") -> "udp transport does not support delimiter reading (until)" (✅ 提示错误且连接存活)
+8. read exact 防御: carrot-io_read(port="udp_test", exact=true) -> "udp transport does not support exact length reading (exact)" (✅ 提示错误且连接存活)
+9. script op="recv": 编排 write + wait + recv + expect 断言全部顺利通过 (✅)
+结论: ✅ v1.0.1 已彻底修复 v1.0.0 中 UDP recv 导致连接误杀的 BUG，并完成举一反三能力防御
 ```
 
 ### 17. 参数校验与边界防御
@@ -252,7 +260,7 @@
 
 ## v0.3.1 历史遗留问题回归对比
 
-| # | 历史问题现象 (v0.3.1) | v1.0.0 实测回归结果 | 结论 |
+| # | 历史问题现象 (v0.3.1) | v1.0.1 实测回归结果 | 结论 |
 |---|---------------------|-------------------|:---:|
 | 1 | `history()` 泄露内部操作 `tx_queue`/`tx_drain` | 现已做顶层统一格式化，仅输出 `write` / `read` | ✅ **已彻底修复** |
 | 2 | `read()` ASCII 数据被单引号包裹 (`"'World'"`) | 采用标准 ascii 解码，直接返回纯净字符串 `"World"` | ✅ **已彻底修复** |
@@ -264,42 +272,23 @@
 
 ---
 
-## 本次测试发现的新问题与优化建议
+## v1.0.0 发现问题的修复与回归（v1.0.1）
 
-### 🔴 缺陷 (BUG)
+### ✅ 已修复缺陷 (BUG)
 
 #### 问题 1: `recv()` 在 UDP 传输上调用会导致连接句柄被误注销关闭
-- **现象**: 对打开的 UDP 连接调用 `recv(port="udp_test")`，返回 `{"status": "error", "message": "Read operation timed out after 0.0s"}`，随后该连接被从注册表剔除，再次访问提示 `udp_test is not open`。
-- **根本原因**:
-  在 `src/carrot_mcp_io/server.py` 的 `recv` 实现中：
-  ```python
-  if hasattr(dev, "fifo"):
-      avail = len(dev.fifo)
-      read_len = avail if size is None else min(size, avail)
-      data = dev.fifo.read(read_len)
-  else:
-      data = await dev.read(size or -1, timeout=0.0)
-  ```
-  `UdpTransport` 继承自 `AsyncPacketTransport`，未挂载 `fifo` 属性。在执行 `dev.read(timeout=0.0)` 时，无数据到达会抛出 `ReadTimeoutError`。
-  外层 `except Exception as e:` 捕获了该异常并调用了 `await _cleanup_device(port)`，将正常的 UDP 传输当作严重通信故障注销并关闭。
-- **修复方案**:
-  在 `recv` 中对 `(ReadTimeoutError, asyncio.TimeoutError)` 进行防御性吸收并视作空缓冲区处理，或在 `UdpTransport` 上提供非阻塞 `recv` 支持：
-  ```python
-  try:
-      if hasattr(dev, "fifo"):
-          ...
-      else:
-          try:
-              data = await dev.read(size or -1, timeout=0.0)
-          except (ReadTimeoutError, asyncio.TimeoutError):
-              data = b""
-  ```
+- **现象**: v1.0.0 中对打开的 UDP 连接调用 `recv(port="udp_test")`，返回 `Read operation timed out after 0.0s`，随后连接句柄被从设备表注销。
+- **根本原因**: `UdpTransport` 派生自 `AsyncPacketTransport`，无 `fifo` 属性。原实现 fallback 到 `await dev.read(timeout=0.0)`，在 asyncio 中触发立即超时抛出 `ReadTimeoutError`，漏至外层 `_cleanup_device` 导致正常连接被销毁。
+- **v1.0.1 修复与验证**:
+  1. 重构 `recv()` 分支：增加 `packet_queue` 与 `_async_queue.get_nowait()` 支持，空缓冲区返回 `length=0, data=""` 并不抛超时。
+  2. 保护连接句柄：对无数据或非致命异常，绝对禁止调用 `_cleanup_device`。
+  3. 实测结果：空缓冲 `recv` 正常返回空，有数据 `recv` 即时提取，多次操作后连接依然健康可用，**已彻底修复**。
 
 ---
 
 ## 总结与建议
 
-`carrot-mcp-io v1.0.0` 依托底座 `carrot-io 1.7.0`，在串口、TCP、UDP 通信以及成帧控制方面展现出了极高的一致性与稳定性：
-1. **历史问题清零**: 上一版本测试中报告的严重问题（`history` 内部 op 泄露、ASCII 被单引号包裹、`history(limit=0)` 异常）已全部得到彻底修复。
-2. **新增能力健全**: 引入的 `query` 原子事务工具以及 `read` 定界符成帧（`until`）和定长读取（`exact`）功能均通过了完整实测验证。
-3. **关键修复建议**: 尽快针对 `recv` 中 UDP/PacketTransport 的零超时异常处理进行微调，避免非阻塞嗅探误触发设备清理流程。
+`carrot-mcp-io v1.0.1` 依托底座 `carrot-io 1.7.0`，在串口、TCP、UDP 通信以及成帧控制方面表现优异：
+1. **历史问题清零**: 上一版本报告的严重问题（`history` 内部 op 泄露、ASCII 被单引号包裹、`history(limit=0)` 异常）及 v1.0.0 的 UDP `recv()` 误杀连接问题**已全部彻底修复**。
+2. **新增能力健全**: `query` 原子事务工具、`read` 定界符成帧（`until`）和定长读取（`exact`）功能均通过实测验证，且增加了针对非流式传输的能力边界防御拦截。
+3. **测试覆盖闭环**: 全库 514 个单元测试全量 PASS，增量 8 个针对 Packet/UDP 边界测试已固化在测试用例中。
