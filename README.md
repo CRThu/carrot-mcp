@@ -2,7 +2,7 @@
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
-A collection of MCP (Model Context Protocol) servers for various hardware and data interfaces.
+A collection of MCP (Model Context Protocol) servers for document reading and editing (Office Word/Excel and PDF).
 
 ## Installation
 
@@ -13,10 +13,7 @@ Run directly without installing. Always fetches latest version.
 ```bash
 # Run any server directly
 uvx carrot-mcp-pdf@latest
-uvx carrot-mcp-io@latest
-uvx carrot-mcp-nfc@latest
 uvx carrot-mcp-office@latest
-uvx carrot-mcp-sys@latest
 
 # Run via meta package
 uvx carrot-mcp run pdf
@@ -32,17 +29,11 @@ uv tool install carrot-mcp
 
 # Install specific servers
 uv tool install carrot-mcp[pdf]
-uv tool install carrot-mcp[io]
-uv tool install carrot-mcp[nfc]
 uv tool install carrot-mcp[office]
-uv tool install carrot-mcp[sys]
 
 # Or install sub-packages directly
 uv tool install carrot-mcp-pdf
-uv tool install carrot-mcp-io
-uv tool install carrot-mcp-nfc
 uv tool install carrot-mcp-office
-uv tool install carrot-mcp-sys
 
 # Upgrade
 uv tool upgrade carrot-mcp
@@ -61,17 +52,11 @@ pip install carrot-mcp
 
 # Install specific servers
 pip install carrot-mcp[pdf]
-pip install carrot-mcp[io]
-pip install carrot-mcp[nfc]
 pip install carrot-mcp[office]
-pip install carrot-mcp[sys]
 
 # Or install sub-packages directly
 pip install carrot-mcp-pdf
-pip install carrot-mcp-io
-pip install carrot-mcp-nfc
 pip install carrot-mcp-office
-pip install carrot-mcp-sys
 
 # Upgrade
 pip install --upgrade carrot-mcp
@@ -87,10 +72,7 @@ pip uninstall carrot-mcp
 ```bash
 # Run a specific server directly
 uvx carrot-mcp-pdf@latest
-uvx carrot-mcp-io@latest
-uvx carrot-mcp-nfc@latest
 uvx carrot-mcp-office@latest
-uvx carrot-mcp-sys@latest
 
 # List available servers
 uvx carrot-mcp list
@@ -116,10 +98,7 @@ carrot-mcp list
 
 # Run a specific server
 carrot-mcp run pdf
-carrot-mcp run io
-carrot-mcp run nfc
 carrot-mcp run office
-carrot-mcp run sys
 
 # Add all carrot servers to supported agents
 carrot-mcp mcp add
@@ -148,21 +127,15 @@ uv run carrot-mcp run office
 
 ```bash
 python -m carrot_mcp_pdf
-python -m carrot_mcp_io
-python -m carrot_mcp_nfc
 python -m carrot_mcp_office
-python -m carrot_mcp_sys
 ```
 
 ## Available Servers
 
-| Server | Package | Category | Description |
-|--------|---------|----------|-------------|
-| PDF | `carrot-mcp-pdf` | Document | PDF processing |
-| Office | `carrot-mcp-office` | Document | Excel & Word automation with auto-backup |
-| IO | `carrot-mcp-io` | Hardware | Serial, TCP, UDP communication |
-| NFC | `carrot-mcp-nfc` | Hardware | NFC reader (PN532, CLRC663) |
-| SYS | `carrot-mcp-sys` | System | Screenshot capture for multimodal analysis |
+| Server | Package | Description |
+|--------|---------|-------------|
+| PDF | `carrot-mcp-pdf` | PDF reading, TOC, OCR, and search |
+| Office | `carrot-mcp-office` | Word (`.doc`/`.docx`) & Excel (`.xls`/`.xlsx`) automation with auto-backup |
 
 ## Document Servers
 
@@ -251,51 +224,6 @@ Features:
 | `CARROT_MCP_BACKUP_MAX_AGE_DAYS` | Days before backup expiry (default: 14) |
 | `CARROT_MCP_BACKUP_ROOT` | Custom backup directory |
 
-## Hardware Servers
-
-### IO MCP Tools
-
-| Tool | Description |
-|------|-------------|
-| `version` | Get server version info |
-| `list_transports` | List available transport types and serial ports |
-| `open` | Open a connection (serial, tcp, udp) |
-| `close` | Close a connection |
-| `read` | Blocking read from buffer with timeout |
-| `recv` | Non-blocking read from buffer |
-| `write` | Write data (hex or ascii with escape support) |
-| `script` | Execute a sequence of I/O operations (write/read/wait/flush) |
-| `history` | Get operation history for a connection |
-
-### NFC MCP Tools
-
-| Tool | Description |
-|------|-------------|
-| `version` | Get server version info |
-| `list_readers` | List available reader types and transports |
-| `connect` | Connect to NFC reader |
-| `disconnect` | Disconnect from reader |
-| `find` | Find and activate an NFC card |
-| `transceive` | Raw frame exchange with bit-level control |
-| `reqa` | ISO14443-A REQA |
-| `wupa` | ISO14443-A WUPA |
-| `halt` | ISO14443-A HALT |
-| `select` | ISO14443-A SELECT |
-| `anticoll` | ISO14443-A anti-collision |
-| `field_on` | Turn on RF field |
-| `field_off` | Turn off RF field |
-| `script` | Execute a sequence of NFC operations |
-| `trace_get` | Get trace log entries |
-| `trace_clear` | Clear trace log buffer |
-
-### System MCP Tools
-
-| Tool | Description |
-|------|-------------|
-| `version` | Get server version info |
-| `list_monitors` | List all monitors with coordinates and resolution |
-| `screenshot` | Capture screenshot(s) - supports monitor index, region coordinates, or all monitors |
-
 ## MCP Configuration
 
 ### Auto-config (recommended)
@@ -304,7 +232,7 @@ Features:
 carrot-mcp mcp add
 ```
 
-This adds all servers to supported agents (claude, opencode, mimocode). Auto-detects whether to use `carrot-mcp run` or `uvx` based on what's installed. Use `--uvx` or `--local` to override.
+This adds all servers to supported agents (claude, opencode, mimocode, gemini). Auto-detects whether to use `carrot-mcp run` or `uvx` based on what's installed. Use `--uvx` or `--local` to override.
 
 ### Manual config
 
@@ -320,18 +248,6 @@ This adds all servers to supported agents (claude, opencode, mimocode). Auto-det
     "carrot-office": {
       "command": "carrot-mcp",
       "args": ["run", "office"]
-    },
-    "carrot-io": {
-      "command": "carrot-mcp",
-      "args": ["run", "io"]
-    },
-    "carrot-nfc": {
-      "command": "carrot-mcp",
-      "args": ["run", "nfc"]
-    },
-    "carrot-sys": {
-      "command": "carrot-mcp",
-      "args": ["run", "sys"]
     }
   }
 }
@@ -354,24 +270,6 @@ This adds all servers to supported agents (claude, opencode, mimocode). Auto-det
       "command": ["carrot-mcp", "run", "office"],
       "enabled": true,
       "environment": {}
-    },
-    "carrot-io": {
-      "type": "local",
-      "command": ["carrot-mcp", "run", "io"],
-      "enabled": true,
-      "environment": {}
-    },
-    "carrot-nfc": {
-      "type": "local",
-      "command": ["carrot-mcp", "run", "nfc"],
-      "enabled": true,
-      "environment": {}
-    },
-    "carrot-sys": {
-      "type": "local",
-      "command": ["carrot-mcp", "run", "sys"],
-      "enabled": true,
-      "environment": {}
     }
   }
 }
@@ -391,9 +289,6 @@ uv run pytest
 # Run tests for specific server
 uv run pytest tests/pdf/ -v
 uv run pytest tests/office/ -v
-uv run pytest tests/io/ -v
-uv run pytest tests/nfc/ -v
-uv run pytest tests/sys/ -v
 
 # Bump version and release
 bump.bat                        # interactive

@@ -2,15 +2,15 @@
 
 ## Project Overview
 
-Carrot MCP is a collection of MCP (Model Context Protocol) servers for hardware and data interfaces, structured as a UV workspace.
+Carrot MCP is a collection of MCP (Model Context Protocol) servers for document reading and editing (Office Word/Excel and PDF), structured as a UV workspace.
 
 ## Project Structure & Navigation
 
 - `src/carrot_mcp/`: Root CLI entry point (`cli.py`) and agent config managers (`claude.py`, `mimocode.py`, `opencode.py`, `gemini.py`)
-- `packages/carrot-mcp-<name>/`: Independent MCP servers (`io`, `pdf`, `office`, `nfc`, `sys`)
+- `packages/carrot-mcp-<name>/`: Independent MCP servers (`pdf`, `office`)
 - `tests/<name>/`: Test suites matching each sub-package
 - `tests/test_cli.py`, `tests/test_agents.py`: Root CLI and agent config test suites
-- `tests/HIL/`: Hardware-in-the-loop tests and verification scripts
+- `tests/HIL/`: Visual verification scripts and integration test reports
 - **Tool Specs & Architecture**: Defined in each package's `packages/carrot-mcp-<name>/README.md` and `src/carrot_mcp_<name>/server.py`. Consult them on-demand via search/view tools.
 
 ## Build & Test Commands
@@ -19,19 +19,19 @@ Carrot MCP is a collection of MCP (Model Context Protocol) servers for hardware 
 # Dependencies & Testing
 uv sync --all-packages
 uv run pytest                          # Run all tests (unit tests)
-uv run pytest tests/<name>/ -v          # Run specific package tests (e.g. tests/io/)
+uv run pytest tests/<name>/ -v          # Run specific package tests (e.g. tests/office/)
 uv run pytest tests/test_cli.py -v     # Run root CLI tests
 
 # Run MCP Servers
 uv run carrot-mcp list                 # List available servers
-uv run carrot-mcp run <server>         # Run via root CLI (pdf, office, io, nfc, sys)
+uv run carrot-mcp run <server>         # Run via root CLI (pdf, office)
 uv run carrot-mcp-<name>               # Run via package script (e.g. carrot-mcp-pdf)
 uv run python -m carrot_mcp_<name>     # Run package module directly
 ```
 
 ## Engineering Rules & Code Style
 
-- **Python 3.10+** (except `carrot-mcp-nfc` which requires **Python 3.14+**), strict type hints.
+- **Python 3.10+**, strict type hints.
 - **FastMCP Pattern**: Each server uses FastMCP (`from fastmcp import FastMCP`) in `server.py` and implements a `version` tool.
 - **Tool Return Convention**: All tools return a dict `{"status": "ok"|"error", ...}`, except tools returning images (which return `list[TextContent | ImageContent]`).
 - **Version SSOT**: Versions are read dynamically from package metadata via `importlib.metadata.version("<package_name>")`. Never hardcode `__version__` in `__init__.py`.
