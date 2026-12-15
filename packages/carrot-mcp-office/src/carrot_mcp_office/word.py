@@ -14,12 +14,17 @@ from mcp.types import ImageContent, TextContent
 
 from carrot_mcp_office._mcp import mcp, _save_and_return
 from carrot_mcp_office._format import render_table_markdown, parse_index_range
+from carrot_mcp_office._metafile import is_metafile, metafile_to_png
+from carrot_mcp_office._omml import extract_paragraph_text_with_math
 from carrot_mcp_office.convert import ensure_docx_format, format_lock_error, readable_file_path, reject_legacy_write
 
 _NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 _R_NS = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 _A_NS = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
 _MC_NS = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
+_V_NS = "{urn:schemas-microsoft-com:vml}"
+_O_NS = "{urn:schemas-microsoft-com:office:office}"
+_M_NS = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
 
 _HEADING_PATTERN = re.compile(r"^(?:heading|标题)\s*([1-9]|１|２|３|４|５|６|７|８|９)$", re.IGNORECASE)
 _FULLWIDTH_DIGIT_MAP = {
@@ -43,6 +48,174 @@ def _open_doc_readonly(path: str) -> Document:
         return Document(read_path)
 
 
+def _get_para_text(para) -> str:
+    """提取段落完整文本（包含内联/块级 OMML 公式转换后的 LaTeX）。"""
+    return extract_paragraph_text_with_math(para._element)
+
+
+def _get_cell_text(cell) -> str:
+    """提取表格单元格文本（保留段落换行并转换单元格内 OMML 公式）。"""
+    return "\n".join(_get_para_text(p) for p in cell.paragraphs)
+
+
+def _count_omath_in_element(elem) -> int:
+    """统计元素内有效 m:oMath 数量（跳过 mc:Fallback 与修订删除节点避免重复/误计）。"""
+    alt_tag = f"{_MC_NS}AlternateContent"
+    choice_tag = f"{_MC_NS}Choice"
+    fallback_tag = f"{_MC_NS}Fallback"
+    del_tag = f"{_NS}del"
+    move_from_tag = f"{_NS}moveFrom"
+    omath_tag = f"{_M_NS}oMath"
+    count = 0
+
+    def _walk(node) -> None:
+        nonlocal count
+        tag = node.tag
+        if tag in (fallback_tag, del_tag, move_from_tag):
+            return
+        if tag == alt_tag:
+            before = count
+            for child in node:
+                if child.tag == choice_tag:
+                    _walk(child)
+                    if count > before:
+                        break
+            if count == before:
+                for child in node:
+                    if child.tag == fallback_tag:
+                        for sub in child:
+                            _walk(sub)
+            return
+        if tag == omath_tag:
+            count += 1
+            return
+        for child in node:
+            _walk(child)
+
+    _walk(elem)
+    return count
+
+
+def _collect_media_refs(elem) -> list[dict]:
+    """递归收集元素内的图片与 OLE 预览图引用（DrawingML、VML w:pict、OLE w:object），严格遵循 mc:AlternateContent 去重。"""
+    refs: list[dict] = []
+    alt_tag = f"{_MC_NS}AlternateContent"
+    choice_tag = f"{_MC_NS}Choice"
+    fallback_tag = f"{_MC_NS}Fallback"
+    del_tag = f"{_NS}del"
+    move_from_tag = f"{_NS}moveFrom"
+    object_tag = f"{_NS}object"
+    blip_tag = f"{_A_NS}blip"
+    imagedata_tag = f"{_V_NS}imagedata"
+    ole_tag = f"{_O_NS}OLEObject"
+    r_embed_attr = f"{_R_NS}embed"
+    r_id_attr = f"{_R_NS}id"
+
+    def _walk(node, out: list[dict]) -> None:
+        tag = node.tag
+        if tag in (fallback_tag, del_tag, move_from_tag):
+            return
+        if tag == alt_tag:
+            choice_refs: list[dict] = []
+            for child in node:
+                if child.tag == choice_tag:
+                    _walk(child, choice_refs)
+                    if choice_refs:
+                        break
+            if choice_refs:
+                out.extend(choice_refs)
+            else:
+                for child in node:
+                    if child.tag == fallback_tag:
+                        for sub in child:
+                            _walk(sub, out)
+            return
+        if tag == object_tag:
+            ole_el = node.find(f".//{ole_tag}")
+            prog_id = ole_el.get("ProgID") if ole_el is not None else None
+            added = False
+            for img_el in node.findall(f".//{imagedata_tag}"):
+                rid = img_el.get(r_id_attr)
+                if rid:
+                    out.append({"rId": rid, "kind": "ole", "prog_id": prog_id})
+                    added = True
+            if not added:
+                # 无预览图或 imagedata 缺少 r:id 的 OLE 对象也保留计数占位，供 inspect 统计
+                out.append({"rId": None, "kind": "ole", "prog_id": prog_id})
+            return
+        if tag == blip_tag:
+            rid = node.get(r_embed_attr)
+            if rid:
+                out.append({"rId": rid, "kind": "image", "prog_id": None})
+            return
+        if tag == imagedata_tag:
+            rid = node.get(r_id_attr)
+            if rid:
+                out.append({"rId": rid, "kind": "vml_image", "prog_id": None})
+            return
+        for child in node:
+            _walk(child, out)
+
+    _walk(elem, refs)
+    return refs
+
+
+def _extract_images_from_element(elem, part) -> tuple[list[tuple[bytes, str, str | None]], list[str]]:
+    """提取元素内的所有图片与 OLE 预览图；EMF/WMF 自动栅格化为 PNG。
+
+    Returns:
+        (images, warnings)
+        images: list of (img_bytes, mime_type, label) where label is OLE ProgID or None.
+    """
+    images: list[tuple[bytes, str, str | None]] = []
+    warnings: list[str] = []
+
+    for ref in _collect_media_refs(elem):
+        rid = ref["rId"]
+        label = ref["prog_id"]
+        if not rid:
+            if label:
+                warnings.append(f"OLE object '{label}' has no preview image")
+            continue
+        rel = part.rels.get(rid)
+        if rel is None or rel.is_external:
+            continue
+        img_part = rel.target_part
+        img_bytes = img_part.blob
+        content_type = img_part.content_type or "image/png"
+        partname = str(getattr(img_part, "partname", ""))
+
+        if is_metafile(content_type, partname):
+            ext = ".wmf" if ("wmf" in content_type.lower() or partname.lower().endswith(".wmf")) else ".emf"
+            try:
+                img_bytes = metafile_to_png(img_bytes, ext=ext)
+                content_type = "image/png"
+            except Exception as exc:
+                tag = f" ({label})" if label else ""
+                warnings.append(f"Skipped metafile preview{tag} [{ext}]: {exc}")
+                continue
+
+        images.append((img_bytes, content_type, label))
+
+    return images, warnings
+
+
+def _extract_images_from_table(table) -> tuple[list[tuple[bytes, str, str | None]], list[str]]:
+    """提取表格所有去重单元格中的图片与 OLE 预览图。"""
+    images: list[tuple[bytes, str, str | None]] = []
+    warnings: list[str] = []
+    seen_tc: set = set()
+    for row in table.rows:
+        for cell in row.cells:
+            if cell._tc in seen_tc:
+                continue
+            seen_tc.add(cell._tc)
+            c_imgs, c_warns = _extract_images_from_element(cell._tc, table.part)
+            images.extend(c_imgs)
+            warnings.extend(c_warns)
+    return images, warnings
+
+
 def _extract_para_textboxes(para) -> list[str]:
     """提取段落内嵌文本框（w:txbxContent）的纯文本列表。
 
@@ -53,38 +226,19 @@ def _extract_para_textboxes(para) -> list[str]:
     alt_tag = f"{_MC_NS}AlternateContent"
     choice_tag = f"{_MC_NS}Choice"
     fallback_tag = f"{_MC_NS}Fallback"
+    del_tag = f"{_NS}del"
+    move_from_tag = f"{_NS}moveFrom"
     txbx_tag = f"{_NS}txbxContent"
     p_tag = f"{_NS}p"
-    t_tag = f"{_NS}t"
-    br_tag = f"{_NS}br"
-    cr_tag = f"{_NS}cr"
-    tab_tag = f"{_NS}tab"
 
     def _collect_para_text(p_el) -> str:
-        parts: list[str] = []
-
-        def _walk_p(node) -> None:
-            tag = node.tag
-            if tag == fallback_tag or tag == txbx_tag:
-                return
-            if tag == t_tag:
-                if node.text:
-                    parts.append(node.text)
-                return
-            if tag == br_tag or tag == cr_tag:
-                parts.append("\n")
-                return
-            if tag == tab_tag:
-                parts.append("\t")
-                return
-            for child in node:
-                _walk_p(child)
-
-        _walk_p(p_el)
-        return "".join(parts).strip()
+        # 复用统一段落提取器，确保文本框内的 OMML 公式与软换行/制表符一并保留
+        return extract_paragraph_text_with_math(p_el).strip()
 
     def _walk(elem, out: list[str]) -> None:
         tag = elem.tag
+        if tag in (del_tag, move_from_tag):
+            return
         if tag == alt_tag:
             choice_out: list[str] = []
             for child in elem:
@@ -129,10 +283,10 @@ def _extract_para_textboxes(para) -> list[str]:
 
 
 def _extract_container_text(container) -> str:
-    """提取页眉/页脚容器中的段落、文本框与表格文本（水平与垂直合并单元格均去重）。"""
+    """提取页眉/页脚容器中的段落、文本框与表格文本（含 OMML 公式，水平与垂直合并单元格均去重）。"""
     lines: list[str] = []
     for p in container.paragraphs:
-        txt = p.text.strip()
+        txt = _get_para_text(p).strip()
         if txt:
             lines.append(txt)
         for tb in _extract_para_textboxes(p):
@@ -145,7 +299,7 @@ def _extract_container_text(container) -> str:
                 if cell._tc in seen_tc:
                     continue
                 seen_tc.add(cell._tc)
-                c_txt = cell.text.strip()
+                c_txt = _get_cell_text(cell).strip()
                 if c_txt:
                     cells_txt.append(c_txt)
             if cells_txt:
@@ -207,7 +361,7 @@ def _handle_docx_write(path: str) -> dict | None:
 
 @mcp.tool()
 def inspect(path: str) -> dict:
-    """Inspect document structure (paragraphs, tables, images, textboxes, headers/footers, styles).
+    """Inspect document structure (paragraphs, tables, images, OLE objects, math formulas, textboxes, headers/footers, styles).
 
     Args:
         path: Absolute path to the .doc/.docx file.
@@ -218,17 +372,42 @@ def inspect(path: str) -> dict:
         if err:
             return err
         doc = _open_doc_readonly(resolved_path)
-        non_empty_paras = sum(1 for p in doc.paragraphs if p.text.strip())
+        non_empty_paras = sum(1 for p in doc.paragraphs if _get_para_text(p).strip())
         tables = [{"index": i, "rows": len(t.rows), "cols": len(t.columns)} for i, t in enumerate(doc.tables)]
         image_count = 0
+        ole_object_count = 0
+        ole_objects: dict[str, int] = {}
+        math_count = 0
         textbox_count = 0
-        for p in doc.paragraphs:
-            for run in p.runs:
-                # 仅统计包含图片位图（a:blip）的 drawing，避免将纯文本框重复计入图片数
-                for drawing in run._element.findall(f".//{_NS}drawing"):
-                    if drawing.findall(f".//{_A_NS}blip"):
+
+        def _tally_refs(refs: list[dict], part) -> None:
+            nonlocal image_count, ole_object_count
+            for ref in refs:
+                rid = ref["rId"]
+                if rid:
+                    rel = part.rels.get(rid)
+                    if rel is not None and not rel.is_external:
                         image_count += 1
+                if ref["kind"] == "ole":
+                    ole_object_count += 1
+                    prog = ref["prog_id"] or "Unknown"
+                    ole_objects[prog] = ole_objects.get(prog, 0) + 1
+
+        for p in doc.paragraphs:
+            _tally_refs(_collect_media_refs(p._element), p.part)
+            math_count += _count_omath_in_element(p._element)
             textbox_count += len(_extract_para_textboxes(p))
+
+        for t in doc.tables:
+            seen_tc: set = set()
+            for row in t.rows:
+                for cell in row.cells:
+                    if cell._tc in seen_tc:
+                        continue
+                    seen_tc.add(cell._tc)
+                    _tally_refs(_collect_media_refs(cell._tc), t.part)
+                    math_count += _count_omath_in_element(cell._tc)
+
         headers, footers = _extract_headers_footers(doc)
         styles = list(dict.fromkeys(p.style.name for p in doc.paragraphs))
         return {
@@ -238,6 +417,9 @@ def inspect(path: str) -> dict:
             "non_empty_paragraphs": non_empty_paras,
             "table_count": len(doc.tables),
             "image_count": image_count,
+            "ole_object_count": ole_object_count,
+            "ole_objects": ole_objects,
+            "math_count": math_count,
             "textbox_count": textbox_count,
             "headers": headers,
             "footers": footers,
@@ -586,7 +768,7 @@ def get_table(
         if table_index < 0 or table_index >= len(doc.tables):
             return {"status": "error", "message": f"Table index {table_index} out of range (0-{len(doc.tables)-1})"}
         table = doc.tables[table_index]
-        all_data = [[cell.text for cell in row.cells] for row in table.rows]
+        all_data = [[_get_cell_text(cell) for cell in row.cells] for row in table.rows]
 
         if row_range is not None:
             selected_rows = parse_index_range(row_range, len(all_data) - 1)
@@ -786,26 +968,9 @@ def _flatten_outline(nodes: list[dict]) -> list[dict]:
     return result
 
 
-def _has_images_in_para(para) -> bool:
-    return bool(para._element.findall(f".//{_NS}drawing"))
-
-
-def _extract_images_from_para(para) -> list[tuple[bytes, str]]:
-    """Extract (image_bytes, mime_type) from a paragraph's inline drawings."""
-    images = []
-    for drawing in para._element.findall(f".//{_NS}drawing"):
-        for blip in drawing.findall(f".//{_A_NS}blip"):
-            rId = blip.get(f"{_R_NS}embed")
-            if not rId:
-                continue
-            rel = para.part.rels.get(rId)
-            if rel is None:
-                continue
-            img_part = rel.target_part
-            img_bytes = img_part.blob
-            content_type = img_part.content_type or "image/png"
-            images.append((img_bytes, content_type))
-    return images
+def _extract_images_from_para(para) -> tuple[list[tuple[bytes, str, str | None]], list[str]]:
+    """Extract (image_bytes, mime_type, label) from a paragraph (DrawingML, VML, and OLE previews)."""
+    return _extract_images_from_element(para._element, para.part)
 
 
 _parse_sections = parse_index_range
@@ -837,7 +1002,7 @@ def get_outline(path: str) -> dict:
         for i, para in enumerate(doc.paragraphs):
             level = _get_paragraph_outline_level(para, style_map)
             if level is not None:
-                headings.append({"level": level, "title": para.text, "index": i})
+                headings.append({"level": level, "title": _get_para_text(para), "index": i})
 
         stack: list[dict] = []
         tree: list[dict] = []
@@ -888,10 +1053,11 @@ def _get_element_heading_paths(doc: Document) -> tuple[dict[int, list[str]], dic
             p_idx = p_map[child]
             p = doc.paragraphs[p_idx]
             level = _get_paragraph_outline_level(p, style_map)
-            if level is not None and p.text.strip():
+            p_text = _get_para_text(p).strip()
+            if level is not None and p_text:
                 while heading_stack and heading_stack[-1]["level"] >= level:
                     heading_stack.pop()
-                heading_stack.append({"level": level, "title": p.text.strip()})
+                heading_stack.append({"level": level, "title": p_text})
             para_paths[p_idx] = [h["title"] for h in heading_stack]
         elif child in t_map:
             t_idx = t_map[child]
@@ -950,27 +1116,32 @@ def get_content(
             para_texts_for_md = []
             img_idx = 0
             out_of_range = []
+            media_warnings: list[str] = []
             for p_idx in para_indices:
                 if p_idx < 0 or p_idx >= len(doc.paragraphs):
                     out_of_range.append(p_idx)
                     continue
                 para = doc.paragraphs[p_idx]
+                para_text = _get_para_text(para)
                 textboxes = _extract_para_textboxes(para)
-                if para.text.strip() or textboxes:
-                    if para.text.strip():
-                        para_texts_for_md.append(para.text.strip())
+                if para_text.strip() or textboxes:
+                    if para_text.strip():
+                        para_texts_for_md.append(para_text.strip())
                     for tb in textboxes:
                         para_texts_for_md.append("\n".join(f"> [文本框] {line}" for line in tb.splitlines()))
-                    p_entry: dict = {"index": p_idx, "text": para.text, "style": para.style.name}
+                    p_entry: dict = {"index": p_idx, "text": para_text, "style": para.style.name}
                     if textboxes:
                         p_entry["textboxes"] = textboxes
                     paragraphs.append(p_entry)
-                for img_bytes, mime in _extract_images_from_para(para):
+                p_imgs, p_warns = _extract_images_from_para(para)
+                media_warnings.extend(p_warns)
+                for img_bytes, mime, label in p_imgs:
+                    tag = f" [{label}]" if label else ""
                     result.append(ImageContent(
                         type="image",
                         data=base64.b64encode(img_bytes).decode(),
                         mimeType=mime,
-                        context=f"Paragraph {p_idx}, image {img_idx}",
+                        context=f"Paragraph {p_idx}{tag}, image {img_idx}",
                     ))
                     img_idx += 1
             meta: dict = {
@@ -985,6 +1156,8 @@ def get_content(
                 meta["markdown"] = "\n\n".join(para_texts_for_md)
             if out_of_range:
                 meta["warning"] = f"Paragraphs out of range (0-{len(doc.paragraphs)-1}): {out_of_range}"
+            if media_warnings:
+                meta["warnings"] = media_warnings
             result.insert(0, TextContent(type="text", text=json.dumps(meta, ensure_ascii=False)))
             return result
 
@@ -993,7 +1166,7 @@ def get_content(
         for i, para in enumerate(doc.paragraphs):
             level = _get_paragraph_outline_level(para, style_map)
             if level is not None:
-                headings.append({"level": level, "title": para.text, "index": i})
+                headings.append({"level": level, "title": _get_para_text(para), "index": i})
 
         stack: list[dict] = []
         tree: list[dict] = []
@@ -1039,6 +1212,7 @@ def get_content(
         sections_meta = []
         section_markdowns = []
         out_of_range = []
+        media_warnings: list[str] = []
 
         p_elem_map = {p._element: (i, p) for i, p in enumerate(doc.paragraphs)}
         t_elem_map = {t._element: (i, t) for i, t in enumerate(doc.tables)}
@@ -1067,34 +1241,33 @@ def get_content(
             sec_md_parts.append(f"{prefix} {sec_node['title']}")
             img_idx = 0
 
-            # 1. Collect structured paragraphs
-            for j in range(start_p_idx, end_p_idx):
-                para = doc.paragraphs[j]
-                textboxes = _extract_para_textboxes(para)
-                if para.text.strip() or textboxes:
-                    p_entry = {"index": j, "text": para.text, "style": para.style.name}
-                    if textboxes:
-                        p_entry["textboxes"] = textboxes
-                    paragraphs.append(p_entry)
-                for img_bytes, mime in _extract_images_from_para(para):
-                    result.append(ImageContent(
-                        type="image",
-                        data=base64.b64encode(img_bytes).decode(),
-                        mimeType=mime,
-                        context=f"Section {sec_idx} ({sec_node['title']}), image {img_idx}",
-                    ))
-                    img_idx += 1
-
-            # 2. Collect body elements in visual order for markdown and tables
+            # 单次按文档视觉顺序遍历，同步收集段落、表格、文本框与图片，确保图片顺序与正文完全一致
             in_section = False
             for child in doc.element.body:
                 if child is start_elem:
                     in_section = True
-                    # 标题段落自身若锚定了文本框，也同步输出到 Markdown
                     if child in p_elem_map:
-                        _, start_para = p_elem_map[child]
-                        for tb in _extract_para_textboxes(start_para):
+                        j, start_para = p_elem_map[child]
+                        start_text = _get_para_text(start_para)
+                        start_tbs = _extract_para_textboxes(start_para)
+                        if start_text.strip() or start_tbs:
+                            p_entry = {"index": j, "text": start_text, "style": start_para.style.name}
+                            if start_tbs:
+                                p_entry["textboxes"] = start_tbs
+                            paragraphs.append(p_entry)
+                        for tb in start_tbs:
                             sec_md_parts.append("\n".join(f"> [文本框] {line}" for line in tb.splitlines()))
+                        p_imgs, p_warns = _extract_images_from_para(start_para)
+                        media_warnings.extend(p_warns)
+                        for img_bytes, mime, label in p_imgs:
+                            tag = f" [{label}]" if label else ""
+                            result.append(ImageContent(
+                                type="image",
+                                data=base64.b64encode(img_bytes).decode(),
+                                mimeType=mime,
+                                context=f"Section {sec_idx} ({sec_node['title']}){tag}, image {img_idx}",
+                            ))
+                            img_idx += 1
                     continue
                 if end_elem is not None and child is end_elem:
                     break
@@ -1102,18 +1275,47 @@ def get_content(
                     continue
 
                 if child in p_elem_map:
-                    _, para = p_elem_map[child]
-                    if para.text.strip():
-                        sec_md_parts.append(para.text.strip())
-                    for tb in _extract_para_textboxes(para):
+                    j, para = p_elem_map[child]
+                    para_text = _get_para_text(para)
+                    textboxes = _extract_para_textboxes(para)
+                    if para_text.strip() or textboxes:
+                        p_entry = {"index": j, "text": para_text, "style": para.style.name}
+                        if textboxes:
+                            p_entry["textboxes"] = textboxes
+                        paragraphs.append(p_entry)
+                    if para_text.strip():
+                        sec_md_parts.append(para_text.strip())
+                    for tb in textboxes:
                         sec_md_parts.append("\n".join(f"> [文本框] {line}" for line in tb.splitlines()))
+                    p_imgs, p_warns = _extract_images_from_para(para)
+                    media_warnings.extend(p_warns)
+                    for img_bytes, mime, label in p_imgs:
+                        tag = f" [{label}]" if label else ""
+                        result.append(ImageContent(
+                            type="image",
+                            data=base64.b64encode(img_bytes).decode(),
+                            mimeType=mime,
+                            context=f"Section {sec_idx} ({sec_node['title']}){tag}, image {img_idx}",
+                        ))
+                        img_idx += 1
                 elif child in t_elem_map:
                     t_idx, tbl = t_elem_map[child]
-                    rows = [[cell.text for cell in row.cells] for row in tbl.rows]
+                    rows = [[_get_cell_text(cell) for cell in row.cells] for row in tbl.rows]
                     tables.append({"table_index": t_idx, "rows": len(rows), "cols": len(rows[0]) if rows else 0, "data": rows})
                     tbl_md = render_table_markdown(rows)
                     if tbl_md:
                         sec_md_parts.append(tbl_md)
+                    t_imgs, t_warns = _extract_images_from_table(tbl)
+                    media_warnings.extend(t_warns)
+                    for img_bytes, mime, label in t_imgs:
+                        tag = f" [{label}]" if label else ""
+                        result.append(ImageContent(
+                            type="image",
+                            data=base64.b64encode(img_bytes).decode(),
+                            mimeType=mime,
+                            context=f"Section {sec_idx} ({sec_node['title']}), Table {t_idx}{tag}, image {img_idx}",
+                        ))
+                        img_idx += 1
 
             sec_entry: dict = {
                 "section": sec_idx,
@@ -1140,6 +1342,8 @@ def get_content(
 
         if out_of_range:
             meta["warning"] = f"Sections out of range (0-{len(flat)-1}): {out_of_range}"
+        if media_warnings:
+            meta["warnings"] = media_warnings
         result.insert(0, TextContent(type="text", text=json.dumps(meta, ensure_ascii=False)))
         return result
     except PermissionError as e:
@@ -1178,15 +1382,17 @@ def grep(path: str, pattern: str, regex: bool = False) -> dict:
         para_paths, table_paths = _get_element_heading_paths(doc)
         matches = []
 
-        # 1. Search paragraphs & embedded textboxes
+        # 1. Search paragraphs (including OMML formulas) & embedded textboxes
+        para_texts = [_get_para_text(p) for p in doc.paragraphs]
         for i, para in enumerate(doc.paragraphs):
-            if para.text.strip() and _match(para.text):
-                ctx_before = [doc.paragraphs[j].text for j in range(max(0, i - 1), i) if doc.paragraphs[j].text.strip()]
-                ctx_after = [doc.paragraphs[j].text for j in range(i + 1, min(len(doc.paragraphs), i + 2)) if doc.paragraphs[j].text.strip()]
+            p_text = para_texts[i]
+            if p_text.strip() and _match(p_text):
+                ctx_before = [para_texts[j] for j in range(max(0, i - 1), i) if para_texts[j].strip()]
+                ctx_after = [para_texts[j] for j in range(i + 1, min(len(doc.paragraphs), i + 2)) if para_texts[j].strip()]
                 matches.append({
                     "type": "paragraph",
                     "index": i,
-                    "text": para.text,
+                    "text": p_text,
                     "style": para.style.name,
                     "heading_path": para_paths.get(i, []),
                     "context_before": ctx_before,
@@ -1205,11 +1411,11 @@ def grep(path: str, pattern: str, regex: bool = False) -> dict:
         for t_idx, table in enumerate(doc.tables):
             if not table.rows:
                 continue
-            header = [cell.text.strip() for cell in table.rows[0].cells]
+            header = [_get_cell_text(cell).strip() for cell in table.rows[0].cells]
             t_heading_path = table_paths.get(t_idx, [])
 
             for r_idx, row in enumerate(table.rows):
-                row_texts = [cell.text.strip() for cell in row.cells]
+                row_texts = [_get_cell_text(cell).strip() for cell in row.cells]
                 matched_cols = [c_idx for c_idx, cell_text in enumerate(row_texts) if _match(cell_text)]
                 if matched_cols:
                     matches.append({
