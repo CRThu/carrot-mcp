@@ -145,23 +145,15 @@ python -m carrot_mcp_office
 |------|-------------|
 | `version` | Get server version info |
 | `get_toc` | Get table of contents with page ranges |
-| `get_pages` | Convert specific pages to markdown (supports multimodal/OCR/force_ocr) |
+| `get_pages` | Convert specific pages to markdown or rendered images |
 | `grep` | Search for exact substring in PDF pages (case-insensitive, supports regex) |
-
-**Environment variables:**
-
-| Variable | Description |
-|----------|-------------|
-| `CARROT_MCP_MODEL` | Vision model name (required if using OCR) |
-| `CARROT_MCP_APIKEY` | API key for the vision model |
-| `CARROT_MCP_PROXY` | HTTP proxy URL for API calls |
-| `CARROT_MCP_FORCE_MULTIMODAL` | `true` = always return images; `false` = always run OCR |
 
 ### Office MCP Tools
 
 | Tool | Description |
 |------|-------------|
 | `version` | Get server version info and backup configuration |
+| `convert_legacy` | Explicitly convert `.doc`/`.xls` to `.docx`/`.xlsx` at a specified `output_path` |
 
 #### Excel Tools
 
@@ -188,11 +180,11 @@ python -m carrot_mcp_office
 
 | Tool | Description |
 |------|-------------|
-| `inspect` | Inspect document structure (paragraphs, tables, images) |
+| `inspect` | Inspect document structure (paragraphs, tables, images, textboxes, headers/footers) |
 | `get_outline` | Get document outline as tree + flat list |
-| `get_content` | Get paragraphs, tables, and images by section or paragraph indices |
+| `get_content` | Get paragraphs (including textboxes), tables, and images by section or paragraph indices |
 | `get_table` | Read table content as 2D array |
-| `grep` | Search for exact substring in paragraphs (case-insensitive, supports regex) |
+| `grep` | Search across paragraphs, textboxes, tables, and headers/footers (case-insensitive, supports regex) |
 | `insert_para` | Insert a paragraph |
 | `modify_para` | Modify paragraph text |
 | `format_para` | Format a paragraph (style, alignment, font) |
@@ -213,7 +205,7 @@ python -m carrot_mcp_office
 
 Features:
 - **Auto-backup**: All modifications are automatically versioned
-- **Legacy format support**: `.doc` → `.docx`, `.xls` → `.xlsx` via win32com (Windows)
+- **Legacy format support**: Read-only tools auto-convert `.doc`/`.xls` into system temp cache (`%TEMP%/carrot-mcp-office/`, zero source directory pollution); use `convert_legacy(path, output_path)` before editing legacy files
 - **100 version limit** with 14-day expiry per file
 
 **Environment variables:**

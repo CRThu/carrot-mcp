@@ -12,7 +12,7 @@ from openpyxl.styles import Font, Alignment
 
 from carrot_mcp_office._mcp import mcp, _save_and_return
 from carrot_mcp_office._format import render_table_markdown
-from carrot_mcp_office.convert import ensure_xlsx_format
+from carrot_mcp_office.convert import ensure_xlsx_format, format_lock_error, readable_file_path, reject_legacy_write
 
 
 def _parse_cell_ref(ref: str) -> tuple[int, int]:
@@ -36,11 +36,16 @@ def _has_data_in_range(ws, min_row: int, min_col: int, max_row: int, max_col: in
 
 
 def _handle_xlsx(path: str) -> tuple[str, dict | None]:
-    """Ensure xlsx format, return (resolved_path, error_or_none)."""
+    """Ensure xlsx format for read-only tools (auto-converts .xls to cache dir)."""
     resolved, err = ensure_xlsx_format(path)
     if err:
         return path, {"status": "error", "message": err}
     return resolved, None
+
+
+def _handle_xlsx_write(path: str) -> dict | None:
+    """Reject legacy .xls writes and guide caller to convert_legacy."""
+    return reject_legacy_write(path)
 
 
 @mcp.tool()
@@ -51,21 +56,28 @@ def workbook_metadata(path: str) -> dict:
         path: Absolute path to the .xls/.xlsx file.
     """
     try:
-        wb = openpyxl.load_workbook(path, read_only=True)
-        try:
-            sheets = wb.sheetnames
-            props = wb.properties
-            return {
-                "status": "ok",
-                "path": path,
-                "sheets": sheets,
-                "title": props.title,
-                "creator": props.creator,
-                "created": str(props.created) if props.created else None,
-                "modified": str(props.modified) if props.modified else None,
-            }
-        finally:
-            wb.close()
+        orig_path = path
+        resolved_path, err = _handle_xlsx(path)
+        if err:
+            return err
+        with readable_file_path(resolved_path) as read_path:
+            wb = openpyxl.load_workbook(read_path, read_only=True)
+            try:
+                sheets = wb.sheetnames
+                props = wb.properties
+                return {
+                    "status": "ok",
+                    "path": orig_path,
+                    "sheets": sheets,
+                    "title": props.title,
+                    "creator": props.creator,
+                    "created": str(props.created) if props.created else None,
+                    "modified": str(props.modified) if props.modified else None,
+                }
+            finally:
+                wb.close()
+    except PermissionError as e:
+        return {"status": "error", "message": format_lock_error(path, e)}
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
@@ -81,42 +93,48 @@ def workbook_grep(path: str, pattern: str, sheet: str | None = None, regex: bool
         regex: If true, treat pattern as a Python regular expression.
     """
     try:
-        wb = openpyxl.load_workbook(path, read_only=True)
-        try:
-            target_sheets = [sheet] if sheet is not None else wb.sheetnames
-            for s in target_sheets:
-                if s not in wb.sheetnames:
-                    return {"status": "error", "message": f"Sheet '{s}' not found"}
+        resolved_path, err = _handle_xlsx(path)
+        if err:
+            return err
+        with readable_file_path(resolved_path) as read_path:
+            wb = openpyxl.load_workbook(read_path, read_only=True)
+            try:
+                target_sheets = [sheet] if sheet is not None else wb.sheetnames
+                for s in target_sheets:
+                    if s not in wb.sheetnames:
+                        return {"status": "error", "message": f"Sheet '{s}' not found"}
 
-            if regex:
-                try:
-                    regex_pattern = re.compile(pattern, re.IGNORECASE)
-                except re.error as e:
-                    return {"status": "error", "message": f"Invalid regex: {e}"}
-                def _match(val: str) -> bool:
-                    return bool(regex_pattern.search(val))
-            else:
-                def _match(val: str) -> bool:
-                    return pattern.lower() in val.lower()
+                if regex:
+                    try:
+                        regex_pattern = re.compile(pattern, re.IGNORECASE)
+                    except re.error as e:
+                        return {"status": "error", "message": f"Invalid regex: {e}"}
+                    def _match(val: str) -> bool:
+                        return bool(regex_pattern.search(val))
+                else:
+                    def _match(val: str) -> bool:
+                        return pattern.lower() in val.lower()
 
-            results = []
-            for s in target_sheets:
-                ws = wb[s]
-                for row in ws.iter_rows():
-                    for cell in row:
-                        if cell.value is not None and _match(str(cell.value)):
-                            results.append({"sheet": s, "cell": cell.coordinate, "value": cell.value})
-            return {
-                "status": "ok",
-                "pattern": pattern,
-                "sheet": sheet,
-                "sheets_searched": target_sheets,
-                "regex": regex,
-                "results": results,
-                "count": len(results),
-            }
-        finally:
-            wb.close()
+                results = []
+                for s in target_sheets:
+                    ws = wb[s]
+                    for row in ws.iter_rows():
+                        for cell in row:
+                            if cell.value is not None and _match(str(cell.value)):
+                                results.append({"sheet": s, "cell": cell.coordinate, "value": cell.value})
+                return {
+                    "status": "ok",
+                    "pattern": pattern,
+                    "sheet": sheet,
+                    "sheets_searched": target_sheets,
+                    "regex": regex,
+                    "results": results,
+                    "count": len(results),
+                }
+            finally:
+                wb.close()
+    except PermissionError as e:
+        return {"status": "error", "message": format_lock_error(path, e)}
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
@@ -126,12 +144,12 @@ def create_sheet(path: str, name: str, index: int | None = None) -> dict:
     """Create a new sheet in the workbook. Creates the workbook if it doesn't exist.
 
     Args:
-        path: Absolute path to the .xls/.xlsx file.
+        path: Absolute path to the .xlsx file (convert .xls via convert_legacy first).
         name: Name for the new sheet.
         index: Position (0-based). None appends at end.
     """
     try:
-        path, err = _handle_xlsx(path)
+        err = _handle_xlsx_write(path)
         if err:
             return err
         if os.path.exists(path):
@@ -146,6 +164,8 @@ def create_sheet(path: str, name: str, index: int | None = None) -> dict:
             return _save_and_return(path, "create_sheet", {"status": "ok", "sheet": name, "index": index})
         finally:
             wb.close()
+    except PermissionError as e:
+        return {"status": "error", "message": format_lock_error(path, e)}
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
@@ -155,12 +175,12 @@ def rename_sheet(path: str, old_name: str, new_name: str) -> dict:
     """Rename a sheet.
 
     Args:
-        path: Absolute path to the .xls/.xlsx file.
+        path: Absolute path to the .xlsx file (convert .xls via convert_legacy first).
         old_name: Current sheet name.
         new_name: New sheet name.
     """
     try:
-        path, err = _handle_xlsx(path)
+        err = _handle_xlsx_write(path)
         if err:
             return err
         wb = openpyxl.load_workbook(path)
@@ -175,6 +195,8 @@ def rename_sheet(path: str, old_name: str, new_name: str) -> dict:
             return _save_and_return(path, "rename_sheet", {"status": "ok", "old_name": old_name, "new_name": new_name})
         finally:
             wb.close()
+    except PermissionError as e:
+        return {"status": "error", "message": format_lock_error(path, e)}
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
@@ -184,11 +206,11 @@ def delete_sheet(path: str, name: str) -> dict:
     """Delete a sheet from the workbook.
 
     Args:
-        path: Absolute path to the .xls/.xlsx file.
+        path: Absolute path to the .xlsx file (convert .xls via convert_legacy first).
         name: Sheet name to delete.
     """
     try:
-        path, err = _handle_xlsx(path)
+        err = _handle_xlsx_write(path)
         if err:
             return err
         wb = openpyxl.load_workbook(path)
@@ -202,6 +224,8 @@ def delete_sheet(path: str, name: str) -> dict:
             return _save_and_return(path, "delete_sheet", {"status": "ok", "sheet": name})
         finally:
             wb.close()
+    except PermissionError as e:
+        return {"status": "error", "message": format_lock_error(path, e)}
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
@@ -211,13 +235,13 @@ def insert_rows(path: str, sheet: str, start: int, count: int = 1) -> dict:
     """Insert rows into a sheet.
 
     Args:
-        path: Absolute path to the .xls/.xlsx file.
+        path: Absolute path to the .xlsx file (convert .xls via convert_legacy first).
         sheet: Sheet name.
         start: Row number to start inserting at (1-based).
         count: Number of rows to insert.
     """
     try:
-        path, err = _handle_xlsx(path)
+        err = _handle_xlsx_write(path)
         if err:
             return err
         wb = openpyxl.load_workbook(path)
@@ -230,6 +254,8 @@ def insert_rows(path: str, sheet: str, start: int, count: int = 1) -> dict:
             return _save_and_return(path, "insert_rows", {"status": "ok", "sheet": sheet, "start": start, "count": count})
         finally:
             wb.close()
+    except PermissionError as e:
+        return {"status": "error", "message": format_lock_error(path, e)}
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
@@ -239,13 +265,13 @@ def delete_rows(path: str, sheet: str, start: int, count: int = 1) -> dict:
     """Delete rows from a sheet.
 
     Args:
-        path: Absolute path to the .xls/.xlsx file.
+        path: Absolute path to the .xlsx file (convert .xls via convert_legacy first).
         sheet: Sheet name.
         start: Row number to start deleting at (1-based).
         count: Number of rows to delete.
     """
     try:
-        path, err = _handle_xlsx(path)
+        err = _handle_xlsx_write(path)
         if err:
             return err
         wb = openpyxl.load_workbook(path)
@@ -258,6 +284,8 @@ def delete_rows(path: str, sheet: str, start: int, count: int = 1) -> dict:
             return _save_and_return(path, "delete_rows", {"status": "ok", "sheet": sheet, "start": start, "count": count})
         finally:
             wb.close()
+    except PermissionError as e:
+        return {"status": "error", "message": format_lock_error(path, e)}
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
@@ -267,13 +295,13 @@ def insert_columns(path: str, sheet: str, start: int, count: int = 1) -> dict:
     """Insert columns into a sheet.
 
     Args:
-        path: Absolute path to the .xls/.xlsx file.
+        path: Absolute path to the .xlsx file (convert .xls via convert_legacy first).
         sheet: Sheet name.
         start: Column number to start inserting at (1-based).
         count: Number of columns to insert.
     """
     try:
-        path, err = _handle_xlsx(path)
+        err = _handle_xlsx_write(path)
         if err:
             return err
         wb = openpyxl.load_workbook(path)
@@ -286,6 +314,8 @@ def insert_columns(path: str, sheet: str, start: int, count: int = 1) -> dict:
             return _save_and_return(path, "insert_columns", {"status": "ok", "sheet": sheet, "start": start, "count": count})
         finally:
             wb.close()
+    except PermissionError as e:
+        return {"status": "error", "message": format_lock_error(path, e)}
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
@@ -295,13 +325,13 @@ def delete_columns(path: str, sheet: str, start: int, count: int = 1) -> dict:
     """Delete columns from a sheet.
 
     Args:
-        path: Absolute path to the .xls/.xlsx file.
+        path: Absolute path to the .xlsx file (convert .xls via convert_legacy first).
         sheet: Sheet name.
         start: Column number to start deleting at (1-based).
         count: Number of columns to delete.
     """
     try:
-        path, err = _handle_xlsx(path)
+        err = _handle_xlsx_write(path)
         if err:
             return err
         wb = openpyxl.load_workbook(path)
@@ -314,6 +344,8 @@ def delete_columns(path: str, sheet: str, start: int, count: int = 1) -> dict:
             return _save_and_return(path, "delete_columns", {"status": "ok", "sheet": sheet, "start": start, "count": count})
         finally:
             wb.close()
+    except PermissionError as e:
+        return {"status": "error", "message": format_lock_error(path, e)}
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
@@ -330,32 +362,38 @@ def read_range(path: str, sheet: str, start: str, end: str | None = None, format
         format: Output presentation format ("markdown" or "json", default "markdown").
     """
     try:
-        wb = openpyxl.load_workbook(path, read_only=True)
-        try:
-            if sheet not in wb.sheetnames:
-                return {"status": "error", "message": f"Sheet '{sheet}' not found"}
-            ws = wb[sheet]
-            if end is None:
-                cell = ws[start]
-                return {"status": "ok", "sheet": sheet, "cell": start, "value": cell.value}
-            min_row, min_col, max_row, max_col = _parse_range(start, end)
-            data = []
-            for row in ws.iter_rows(min_row=min_row, min_col=min_col, max_row=max_row, max_col=max_col):
-                data.append([cell.value for cell in row])
-            res = {
-                "status": "ok",
-                "sheet": sheet,
-                "range": f"{start}:{end}",
-                "rows": len(data),
-                "cols": len(data[0]) if data else 0,
-            }
-            if format == "markdown":
-                res["markdown"] = render_table_markdown(data)
-            else:
-                res["data"] = data
-            return res
-        finally:
-            wb.close()
+        resolved_path, err = _handle_xlsx(path)
+        if err:
+            return err
+        with readable_file_path(resolved_path) as read_path:
+            wb = openpyxl.load_workbook(read_path, read_only=True)
+            try:
+                if sheet not in wb.sheetnames:
+                    return {"status": "error", "message": f"Sheet '{sheet}' not found"}
+                ws = wb[sheet]
+                if end is None:
+                    cell = ws[start]
+                    return {"status": "ok", "sheet": sheet, "cell": start, "value": cell.value}
+                min_row, min_col, max_row, max_col = _parse_range(start, end)
+                data = []
+                for row in ws.iter_rows(min_row=min_row, min_col=min_col, max_row=max_row, max_col=max_col):
+                    data.append([cell.value for cell in row])
+                res = {
+                    "status": "ok",
+                    "sheet": sheet,
+                    "range": f"{start}:{end}",
+                    "rows": len(data),
+                    "cols": len(data[0]) if data else 0,
+                }
+                if format == "markdown":
+                    res["markdown"] = render_table_markdown(data)
+                else:
+                    res["data"] = data
+                return res
+            finally:
+                wb.close()
+    except PermissionError as e:
+        return {"status": "error", "message": format_lock_error(path, e)}
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
@@ -371,14 +409,14 @@ def write_range(
     """Write a 2D array of values to a range.
 
     Args:
-        path: Absolute path to the .xls/.xlsx file.
+        path: Absolute path to the .xlsx file (convert .xls via convert_legacy first).
         sheet: Sheet name.
         start: Start cell reference (e.g. "A1").
         data: 2D array of values to write. Formulas should be strings starting with "=".
         overwrite: If False, returns error when target cells contain data. Set True to allow overwrite.
     """
     try:
-        path, err = _handle_xlsx(path)
+        err = _handle_xlsx_write(path)
         if err:
             return err
         wb = openpyxl.load_workbook(path)
@@ -401,6 +439,8 @@ def write_range(
             return _save_and_return(path, "write_range", {"status": "ok", "sheet": sheet, "start": start, "rows": len(data), "cols": len(data[0]) if data else 0})
         finally:
             wb.close()
+    except PermissionError as e:
+        return {"status": "error", "message": format_lock_error(path, e)}
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
@@ -417,7 +457,7 @@ def copy_range(
     """Copy a range of cells to another location.
 
     Args:
-        path: Absolute path to the .xls/.xlsx file.
+        path: Absolute path to the .xlsx file (convert .xls via convert_legacy first).
         sheet: Sheet name.
         source_start: Source range start cell (e.g. "A1").
         source_end: Source range end cell (e.g. "B2").
@@ -425,7 +465,7 @@ def copy_range(
         overwrite: If False, returns error when target cells contain data. Set True to allow overwrite.
     """
     try:
-        path, err = _handle_xlsx(path)
+        err = _handle_xlsx_write(path)
         if err:
             return err
         wb = openpyxl.load_workbook(path)
@@ -457,6 +497,8 @@ def copy_range(
             return _save_and_return(path, "copy_range", {"status": "ok", "sheet": sheet, "source": f"{source_start}:{source_end}", "target": target_start})
         finally:
             wb.close()
+    except PermissionError as e:
+        return {"status": "error", "message": format_lock_error(path, e)}
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
@@ -466,13 +508,13 @@ def delete_range(path: str, sheet: str, start: str, end: str) -> dict:
     """Clear cell contents in a range (keeps formatting).
 
     Args:
-        path: Absolute path to the .xls/.xlsx file.
+        path: Absolute path to the .xlsx file (convert .xls via convert_legacy first).
         sheet: Sheet name.
         start: Start cell reference (e.g. "A1").
         end: End cell reference (e.g. "B2").
     """
     try:
-        path, err = _handle_xlsx(path)
+        err = _handle_xlsx_write(path)
         if err:
             return err
         wb = openpyxl.load_workbook(path)
@@ -488,6 +530,8 @@ def delete_range(path: str, sheet: str, start: str, end: str) -> dict:
             return _save_and_return(path, "delete_range", {"status": "ok", "sheet": sheet, "range": f"{start}:{end}"})
         finally:
             wb.close()
+    except PermissionError as e:
+        return {"status": "error", "message": format_lock_error(path, e)}
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
@@ -501,21 +545,27 @@ def read_chart(path: str, sheet: str) -> dict:
         sheet: Sheet name.
     """
     try:
-        wb = openpyxl.load_workbook(path)
-        try:
-            if sheet not in wb.sheetnames:
-                return {"status": "error", "message": f"Sheet '{sheet}' not found"}
-            ws = wb[sheet]
-            charts = []
-            for i, chart in enumerate(ws._charts):
-                charts.append({
-                    "index": i,
-                    "type": type(chart).__name__,
-                    "title": chart.title,
-                })
-            return {"status": "ok", "sheet": sheet, "charts": charts, "count": len(charts)}
-        finally:
-            wb.close()
+        resolved_path, err = _handle_xlsx(path)
+        if err:
+            return err
+        with readable_file_path(resolved_path) as read_path:
+            wb = openpyxl.load_workbook(read_path)
+            try:
+                if sheet not in wb.sheetnames:
+                    return {"status": "error", "message": f"Sheet '{sheet}' not found"}
+                ws = wb[sheet]
+                charts = []
+                for i, chart in enumerate(ws._charts):
+                    charts.append({
+                        "index": i,
+                        "type": type(chart).__name__,
+                        "title": chart.title,
+                    })
+                return {"status": "ok", "sheet": sheet, "charts": charts, "count": len(charts)}
+            finally:
+                wb.close()
+    except PermissionError as e:
+        return {"status": "error", "message": format_lock_error(path, e)}
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
@@ -532,7 +582,7 @@ def write_chart(
     """Create a chart in the sheet.
 
     Args:
-        path: Absolute path to the .xls/.xlsx file.
+        path: Absolute path to the .xlsx file (convert .xls via convert_legacy first).
         sheet: Sheet name.
         chart_type: One of "bar", "line", "pie", "scatter".
         data_range: Data range reference (e.g. "A1:B5").
@@ -540,7 +590,7 @@ def write_chart(
         title: Chart title.
     """
     try:
-        path, err = _handle_xlsx(path)
+        err = _handle_xlsx_write(path)
         if err:
             return err
         wb = openpyxl.load_workbook(path)
@@ -567,6 +617,8 @@ def write_chart(
             return _save_and_return(path, "write_chart", {"status": "ok", "sheet": sheet, "chart_type": chart_type, "target": target_cell})
         finally:
             wb.close()
+    except PermissionError as e:
+        return {"status": "error", "message": format_lock_error(path, e)}
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
@@ -591,7 +643,7 @@ def format_range(
     """Format a range of cells.
 
     Args:
-        path: Absolute path to the .xls/.xlsx file.
+        path: Absolute path to the .xlsx file (convert .xls via convert_legacy first).
         sheet: Sheet name.
         start: Start cell reference (e.g. "A1").
         end: End cell reference (e.g. "B2").
@@ -607,7 +659,7 @@ def format_range(
         unmerge: Unmerge cells in range.
     """
     try:
-        path, err = _handle_xlsx(path)
+        err = _handle_xlsx_write(path)
         if err:
             return err
         wb = openpyxl.load_workbook(path)
@@ -643,5 +695,7 @@ def format_range(
             return _save_and_return(path, "format_range", {"status": "ok", "sheet": sheet, "range": f"{start}:{end}"})
         finally:
             wb.close()
+    except PermissionError as e:
+        return {"status": "error", "message": format_lock_error(path, e)}
     except Exception as e:
         return {"status": "error", "message": str(e)}

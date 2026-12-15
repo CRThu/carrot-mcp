@@ -14,11 +14,12 @@ from mcp.types import ImageContent, TextContent
 
 from carrot_mcp_office._mcp import mcp, _save_and_return
 from carrot_mcp_office._format import render_table_markdown, parse_index_range
-from carrot_mcp_office.convert import ensure_docx_format
+from carrot_mcp_office.convert import ensure_docx_format, format_lock_error, readable_file_path, reject_legacy_write
 
 _NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 _R_NS = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 _A_NS = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+_MC_NS = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
 
 _HEADING_PATTERN = re.compile(r"^(?:heading|标题)\s*([1-9]|１|２|３|４|５|６|７|８|９)$", re.IGNORECASE)
 _FULLWIDTH_DIGIT_MAP = {
@@ -36,44 +37,215 @@ def _open_or_create_document(path: str) -> Document:
     return Document(path)
 
 
+def _open_doc_readonly(path: str) -> Document:
+    """打开只读 Word 文档；若被 Word 占锁则自动通过临时快照副本打开。"""
+    with readable_file_path(path) as read_path:
+        return Document(read_path)
+
+
+def _extract_para_textboxes(para) -> list[str]:
+    """提取段落内嵌文本框（w:txbxContent）的纯文本列表。
+
+    - 遇到 mc:AlternateContent 时优先提取 mc:Choice，仅当 Choice 无文本框时回退 mc:Fallback。
+    - 保留文本框内的软换行（w:br/w:cr）与制表符（w:tab），避免文字粘连。
+    """
+    results: list[str] = []
+    alt_tag = f"{_MC_NS}AlternateContent"
+    choice_tag = f"{_MC_NS}Choice"
+    fallback_tag = f"{_MC_NS}Fallback"
+    txbx_tag = f"{_NS}txbxContent"
+    p_tag = f"{_NS}p"
+    t_tag = f"{_NS}t"
+    br_tag = f"{_NS}br"
+    cr_tag = f"{_NS}cr"
+    tab_tag = f"{_NS}tab"
+
+    def _collect_para_text(p_el) -> str:
+        parts: list[str] = []
+
+        def _walk_p(node) -> None:
+            tag = node.tag
+            if tag == fallback_tag or tag == txbx_tag:
+                return
+            if tag == t_tag:
+                if node.text:
+                    parts.append(node.text)
+                return
+            if tag == br_tag or tag == cr_tag:
+                parts.append("\n")
+                return
+            if tag == tab_tag:
+                parts.append("\t")
+                return
+            for child in node:
+                _walk_p(child)
+
+        _walk_p(p_el)
+        return "".join(parts).strip()
+
+    def _walk(elem, out: list[str]) -> None:
+        tag = elem.tag
+        if tag == alt_tag:
+            choice_out: list[str] = []
+            for child in elem:
+                if child.tag == choice_tag:
+                    _walk(child, choice_out)
+                    if choice_out:
+                        break
+            if choice_out:
+                out.extend(choice_out)
+            else:
+                for child in elem:
+                    if child.tag == fallback_tag:
+                        _walk(child, out)
+            return
+        if tag == txbx_tag:
+            lines: list[str] = []
+            for p_el in elem.findall(f".//{p_tag}"):
+                # 跳过嵌套在更深层 txbxContent 或 mc:Fallback 中的段落
+                parent = p_el.getparent()
+                skip_p = False
+                while parent is not None and parent is not elem:
+                    if parent.tag == txbx_tag or parent.tag == fallback_tag:
+                        skip_p = True
+                        break
+                    parent = parent.getparent()
+                if skip_p:
+                    continue
+                text = _collect_para_text(p_el)
+                if text:
+                    lines.append(text)
+            if lines:
+                out.append("\n".join(lines))
+            # 继续递归子节点，提取嵌套的更深层文本框
+            for child in elem:
+                _walk(child, out)
+            return
+        for child in elem:
+            _walk(child, out)
+
+    _walk(para._element, results)
+    return results
+
+
+def _extract_container_text(container) -> str:
+    """提取页眉/页脚容器中的段落、文本框与表格文本（水平与垂直合并单元格均去重）。"""
+    lines: list[str] = []
+    for p in container.paragraphs:
+        txt = p.text.strip()
+        if txt:
+            lines.append(txt)
+        for tb in _extract_para_textboxes(p):
+            lines.append(tb)
+    for tbl in container.tables:
+        seen_tc: set = set()
+        for row in tbl.rows:
+            cells_txt: list[str] = []
+            for cell in row.cells:
+                if cell._tc in seen_tc:
+                    continue
+                seen_tc.add(cell._tc)
+                c_txt = cell.text.strip()
+                if c_txt:
+                    cells_txt.append(c_txt)
+            if cells_txt:
+                lines.append(" | ".join(cells_txt))
+    return "\n".join(lines)
+
+
+def _extract_headers_footers(doc: Document) -> tuple[list[dict], list[dict]]:
+    """提取文档去重后的非空页眉与页脚（含首页不同与奇偶页变体，跳过继承上一节的重复节）。"""
+    headers: list[dict] = []
+    footers: list[dict] = []
+    odd_even = bool(getattr(doc.settings, "odd_and_even_pages_header_footer", False))
+
+    for s_idx, sec in enumerate(doc.sections):
+        if s_idx == 0 or not sec.header.is_linked_to_previous:
+            h_text = _extract_container_text(sec.header)
+            if h_text:
+                headers.append({"section_index": s_idx, "text": h_text})
+        if s_idx == 0 or not sec.footer.is_linked_to_previous:
+            f_text = _extract_container_text(sec.footer)
+            if f_text:
+                footers.append({"section_index": s_idx, "text": f_text})
+
+        if sec.different_first_page_header_footer:
+            if s_idx == 0 or not sec.first_page_header.is_linked_to_previous:
+                h_text = _extract_container_text(sec.first_page_header)
+                if h_text:
+                    headers.append({"section_index": s_idx, "variant": "first_page", "text": h_text})
+            if s_idx == 0 or not sec.first_page_footer.is_linked_to_previous:
+                f_text = _extract_container_text(sec.first_page_footer)
+                if f_text:
+                    footers.append({"section_index": s_idx, "variant": "first_page", "text": f_text})
+
+        if odd_even:
+            if s_idx == 0 or not sec.even_page_header.is_linked_to_previous:
+                h_text = _extract_container_text(sec.even_page_header)
+                if h_text:
+                    headers.append({"section_index": s_idx, "variant": "even_page", "text": h_text})
+            if s_idx == 0 or not sec.even_page_footer.is_linked_to_previous:
+                f_text = _extract_container_text(sec.even_page_footer)
+                if f_text:
+                    footers.append({"section_index": s_idx, "variant": "even_page", "text": f_text})
+
+    return headers, footers
+
+
 def _handle_docx(path: str) -> tuple[str, dict | None]:
-    """Ensure docx format, return (resolved_path, error_or_none)."""
+    """Ensure docx format for read-only tools (auto-converts .doc to cache dir)."""
     resolved, err = ensure_docx_format(path)
     if err:
         return path, {"status": "error", "message": err}
     return resolved, None
 
 
+def _handle_docx_write(path: str) -> dict | None:
+    """Reject legacy .doc writes and guide caller to convert_legacy."""
+    return reject_legacy_write(path)
+
+
 @mcp.tool()
 def inspect(path: str) -> dict:
-    """Inspect document structure (paragraphs, tables, images, styles).
+    """Inspect document structure (paragraphs, tables, images, textboxes, headers/footers, styles).
 
     Args:
         path: Absolute path to the .doc/.docx file.
     """
     try:
-        path, err = _handle_docx(path)
+        orig_path = path
+        resolved_path, err = _handle_docx(path)
         if err:
             return err
-        doc = Document(path)
+        doc = _open_doc_readonly(resolved_path)
         non_empty_paras = sum(1 for p in doc.paragraphs if p.text.strip())
         tables = [{"index": i, "rows": len(t.rows), "cols": len(t.columns)} for i, t in enumerate(doc.tables)]
         image_count = 0
+        textbox_count = 0
         for p in doc.paragraphs:
             for run in p.runs:
-                if run._element.findall(".//{http://schemas.openxmlformats.org/wordprocessingml/2006/main}drawing"):
-                    image_count += 1
+                # 仅统计包含图片位图（a:blip）的 drawing，避免将纯文本框重复计入图片数
+                for drawing in run._element.findall(f".//{_NS}drawing"):
+                    if drawing.findall(f".//{_A_NS}blip"):
+                        image_count += 1
+            textbox_count += len(_extract_para_textboxes(p))
+        headers, footers = _extract_headers_footers(doc)
         styles = list(dict.fromkeys(p.style.name for p in doc.paragraphs))
         return {
             "status": "ok",
-            "path": path,
+            "path": orig_path,
             "total_paragraphs": len(doc.paragraphs),
             "non_empty_paragraphs": non_empty_paras,
             "table_count": len(doc.tables),
             "image_count": image_count,
+            "textbox_count": textbox_count,
+            "headers": headers,
+            "footers": footers,
             "styles_used": styles,
             "tables": tables,
         }
+    except PermissionError as e:
+        return {"status": "error", "message": format_lock_error(path, e)}
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
@@ -86,12 +258,12 @@ def insert_para(path: str, text: str | list[str], index: int | None = None) -> d
     it will be inserted as multiple consecutive paragraphs in visual order.
 
     Args:
-        path: Absolute path to the .doc/.docx file.
+        path: Absolute path to the .docx file (convert .doc via convert_legacy first).
         text: Paragraph text (multi-line string or list of strings).
         index: Position (0-based) to insert at. None appends at end.
     """
     try:
-        path, err = _handle_docx(path)
+        err = _handle_docx_write(path)
         if err:
             return err
         doc = _open_or_create_document(path)
@@ -128,6 +300,8 @@ def insert_para(path: str, text: str | list[str], index: int | None = None) -> d
                 "indices": inserted_indices,
             },
         )
+    except PermissionError as e:
+        return {"status": "error", "message": format_lock_error(path, e)}
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
@@ -137,12 +311,12 @@ def modify_para(path: str, index: int, text: str) -> dict:
     """Modify an existing paragraph's text.
 
     Args:
-        path: Absolute path to the .doc/.docx file.
+        path: Absolute path to the .docx file (convert .doc via convert_legacy first).
         index: Paragraph index (0-based).
         text: New text content.
     """
     try:
-        path, err = _handle_docx(path)
+        err = _handle_docx_write(path)
         if err:
             return err
         doc = Document(path)
@@ -158,6 +332,8 @@ def modify_para(path: str, index: int, text: str) -> dict:
             para.text = text
         doc.save(path)
         return _save_and_return(path, "modify_para", {"status": "ok", "index": index, "old_text": old_text, "new_text": text})
+    except PermissionError as e:
+        return {"status": "error", "message": format_lock_error(path, e)}
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
@@ -176,7 +352,7 @@ def format_para(
     """Format a paragraph.
 
     Args:
-        path: Absolute path to the .doc/.docx file.
+        path: Absolute path to the .docx file (convert .doc via convert_legacy first).
         index: Paragraph index (0-based).
         style: Style name (e.g. "Heading 1", "Normal", "Title").
         alignment: Text alignment (left, center, right, justify).
@@ -186,7 +362,7 @@ def format_para(
         font_color: Font color as hex string (e.g. "FF0000").
     """
     try:
-        path, err = _handle_docx(path)
+        err = _handle_docx_write(path)
         if err:
             return err
         doc = Document(path)
@@ -227,6 +403,8 @@ def format_para(
                 run.font.color.rgb = RGBColor.from_string(font_color)
         doc.save(path)
         return _save_and_return(path, "format_para", {"status": "ok", "index": index})
+    except PermissionError as e:
+        return {"status": "error", "message": format_lock_error(path, e)}
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
@@ -236,11 +414,11 @@ def delete_para(path: str, index: int) -> dict:
     """Delete a paragraph.
 
     Args:
-        path: Absolute path to the .doc/.docx file.
+        path: Absolute path to the .docx file (convert .doc via convert_legacy first).
         index: Paragraph index (0-based).
     """
     try:
-        path, err = _handle_docx(path)
+        err = _handle_docx_write(path)
         if err:
             return err
         doc = Document(path)
@@ -251,6 +429,8 @@ def delete_para(path: str, index: int) -> dict:
         parent.remove(para._element)
         doc.save(path)
         return _save_and_return(path, "delete_para", {"status": "ok", "index": index})
+    except PermissionError as e:
+        return {"status": "error", "message": format_lock_error(path, e)}
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
@@ -260,14 +440,14 @@ def insert_table(path: str, rows: int, cols: int, data: list[list] | None = None
     """Insert a table.
 
     Args:
-        path: Absolute path to the .doc/.docx file.
+        path: Absolute path to the .docx file (convert .doc via convert_legacy first).
         rows: Number of rows.
         cols: Number of columns.
         data: Optional 2D array of cell values.
         index: Position (0-based) to insert at. None appends at end.
     """
     try:
-        path, err = _handle_docx(path)
+        err = _handle_docx_write(path)
         if err:
             return err
         doc = _open_or_create_document(path)
@@ -285,6 +465,8 @@ def insert_table(path: str, rows: int, cols: int, data: list[list] | None = None
             ref_table._element.addprevious(table._element)
         doc.save(path)
         return _save_and_return(path, "insert_table", {"status": "ok", "rows": rows, "cols": cols, "index": index if index is not None else len(doc.tables) - 1})
+    except PermissionError as e:
+        return {"status": "error", "message": format_lock_error(path, e)}
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
@@ -294,14 +476,14 @@ def modify_table(path: str, table_index: int, row: int, col: int, text: str) -> 
     """Modify a table cell.
 
     Args:
-        path: Absolute path to the .doc/.docx file.
+        path: Absolute path to the .docx file (convert .doc via convert_legacy first).
         table_index: Table index (0-based).
         row: Row index (0-based).
         col: Column index (0-based).
         text: New cell text.
     """
     try:
-        path, err = _handle_docx(path)
+        err = _handle_docx_write(path)
         if err:
             return err
         doc = Document(path)
@@ -316,6 +498,8 @@ def modify_table(path: str, table_index: int, row: int, col: int, text: str) -> 
         table.rows[row].cells[col].text = text
         doc.save(path)
         return _save_and_return(path, "modify_table", {"status": "ok", "table_index": table_index, "row": row, "col": col, "old_text": old_text, "new_text": text})
+    except PermissionError as e:
+        return {"status": "error", "message": format_lock_error(path, e)}
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
@@ -325,12 +509,12 @@ def format_table(path: str, table_index: int, style: str | None = None) -> dict:
     """Format a table.
 
     Args:
-        path: Absolute path to the .doc/.docx file.
+        path: Absolute path to the .docx file (convert .doc via convert_legacy first).
         table_index: Table index (0-based).
         style: Table style name (e.g. "Table Grid", "Light Shading").
     """
     try:
-        path, err = _handle_docx(path)
+        err = _handle_docx_write(path)
         if err:
             return err
         doc = Document(path)
@@ -344,6 +528,8 @@ def format_table(path: str, table_index: int, style: str | None = None) -> dict:
                 return {"status": "error", "message": f"Style '{style}' not found"}
         doc.save(path)
         return _save_and_return(path, "format_table", {"status": "ok", "table_index": table_index, "style": style})
+    except PermissionError as e:
+        return {"status": "error", "message": format_lock_error(path, e)}
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
@@ -353,11 +539,11 @@ def delete_table(path: str, table_index: int) -> dict:
     """Delete a table.
 
     Args:
-        path: Absolute path to the .doc/.docx file.
+        path: Absolute path to the .docx file (convert .doc via convert_legacy first).
         table_index: Table index (0-based).
     """
     try:
-        path, err = _handle_docx(path)
+        err = _handle_docx_write(path)
         if err:
             return err
         doc = Document(path)
@@ -368,6 +554,8 @@ def delete_table(path: str, table_index: int) -> dict:
         parent.remove(table._element)
         doc.save(path)
         return _save_and_return(path, "delete_table", {"status": "ok", "table_index": table_index})
+    except PermissionError as e:
+        return {"status": "error", "message": format_lock_error(path, e)}
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
@@ -390,10 +578,11 @@ def get_table(
         format: Output format, either "markdown" (default) or "json".
     """
     try:
-        path, err = _handle_docx(path)
+        orig_path = path
+        resolved_path, err = _handle_docx(path)
         if err:
             return err
-        doc = Document(path)
+        doc = _open_doc_readonly(resolved_path)
         if table_index < 0 or table_index >= len(doc.tables):
             return {"status": "error", "message": f"Table index {table_index} out of range (0-{len(doc.tables)-1})"}
         table = doc.tables[table_index]
@@ -409,7 +598,7 @@ def get_table(
 
         res = {
             "status": "ok",
-            "path": path,
+            "path": orig_path,
             "table_index": table_index,
             "total_rows": len(all_data),
             "rows": len(data),
@@ -420,6 +609,8 @@ def get_table(
         else:
             res["data"] = data
         return res
+    except PermissionError as e:
+        return {"status": "error", "message": format_lock_error(path, e)}
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
@@ -429,13 +620,13 @@ def insert_image(path: str, image_path: str, index: int | None = None, width: fl
     """Insert an image into the document.
 
     Args:
-        path: Absolute path to the .doc/.docx file.
+        path: Absolute path to the .docx file (convert .doc via convert_legacy first).
         image_path: Absolute path to the image file.
         index: Paragraph position (0-based) to insert at. None appends at end.
         width: Image width in inches. None uses original size.
     """
     try:
-        path, err = _handle_docx(path)
+        err = _handle_docx_write(path)
         if err:
             return err
         doc = _open_or_create_document(path)
@@ -452,6 +643,8 @@ def insert_image(path: str, image_path: str, index: int | None = None, width: fl
             run.add_picture(image_path)
         doc.save(path)
         return _save_and_return(path, "insert_image", {"status": "ok", "image_path": image_path, "index": index})
+    except PermissionError as e:
+        return {"status": "error", "message": format_lock_error(path, e)}
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
@@ -461,11 +654,11 @@ def delete_image(path: str, image_index: int) -> dict:
     """Delete an inline image by its occurrence index.
 
     Args:
-        path: Absolute path to the .doc/.docx file.
+        path: Absolute path to the .docx file (convert .doc via convert_legacy first).
         image_index: Image occurrence index (0-based, counting across all paragraphs).
     """
     try:
-        path, err = _handle_docx(path)
+        err = _handle_docx_write(path)
         if err:
             return err
         doc = Document(path)
@@ -481,6 +674,8 @@ def delete_image(path: str, image_index: int) -> dict:
                         return _save_and_return(path, "delete_image", {"status": "ok", "image_index": image_index})
                     current_index += 1
         return {"status": "error", "message": f"Image index {image_index} out of range (found {current_index} images)"}
+    except PermissionError as e:
+        return {"status": "error", "message": format_lock_error(path, e)}
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
@@ -632,10 +827,11 @@ def get_outline(path: str) -> dict:
         path: Absolute path to the .doc/.docx file.
     """
     try:
-        path, err = _handle_docx(path)
+        orig_path = path
+        resolved_path, err = _handle_docx(path)
         if err:
             return err
-        doc = Document(path)
+        doc = _open_doc_readonly(resolved_path)
         style_map = _build_style_outline_map(doc)
         headings = []
         for i, para in enumerate(doc.paragraphs):
@@ -659,11 +855,13 @@ def get_outline(path: str) -> dict:
         flat = _flatten_outline(tree)
         return {
             "status": "ok",
-            "path": path,
+            "path": orig_path,
             "outline": tree,
             "flat": flat,
             "count": len(flat),
         }
+    except PermissionError as e:
+        return {"status": "error", "message": format_lock_error(path, e)}
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
@@ -713,7 +911,7 @@ def get_content(
     """Get content for specific outline sections, paragraphs, or heading titles.
 
     Use get_outline or heading names to fetch section content including
-    paragraphs, tables, and images.
+    paragraphs (and embedded textboxes), tables, and images.
     Images are returned as ImageContent attachments (not embedded in JSON).
 
     Args:
@@ -735,14 +933,15 @@ def get_content(
         containing Markdown content or structured section data, followed by image attachments.
     """
     try:
-        path, err = _handle_docx(path)
+        orig_path = path
+        resolved_path, err = _handle_docx(path)
         if err:
             return [TextContent(type="text", text=json.dumps(err))]
         mode_count = sum(1 for m in (section, paragraph, heading) if m is not None)
         if mode_count != 1:
             return [TextContent(type="text", text=json.dumps({"status": "error", "message": "Must provide exactly one of 'section', 'paragraph', or 'heading'"}))]
 
-        doc = Document(path)
+        doc = _open_doc_readonly(resolved_path)
         result: list = []
 
         if paragraph is not None:
@@ -756,9 +955,16 @@ def get_content(
                     out_of_range.append(p_idx)
                     continue
                 para = doc.paragraphs[p_idx]
-                if para.text.strip():
-                    para_texts_for_md.append(para.text.strip())
-                    paragraphs.append({"index": p_idx, "text": para.text, "style": para.style.name})
+                textboxes = _extract_para_textboxes(para)
+                if para.text.strip() or textboxes:
+                    if para.text.strip():
+                        para_texts_for_md.append(para.text.strip())
+                    for tb in textboxes:
+                        para_texts_for_md.append("\n".join(f"> [文本框] {line}" for line in tb.splitlines()))
+                    p_entry: dict = {"index": p_idx, "text": para.text, "style": para.style.name}
+                    if textboxes:
+                        p_entry["textboxes"] = textboxes
+                    paragraphs.append(p_entry)
                 for img_bytes, mime in _extract_images_from_para(para):
                     result.append(ImageContent(
                         type="image",
@@ -769,7 +975,7 @@ def get_content(
                     img_idx += 1
             meta: dict = {
                 "status": "ok",
-                "path": path,
+                "path": orig_path,
                 "mode": "paragraph",
                 "count": len(paragraphs),
             }
@@ -864,8 +1070,12 @@ def get_content(
             # 1. Collect structured paragraphs
             for j in range(start_p_idx, end_p_idx):
                 para = doc.paragraphs[j]
-                if para.text.strip():
-                    paragraphs.append({"index": j, "text": para.text, "style": para.style.name})
+                textboxes = _extract_para_textboxes(para)
+                if para.text.strip() or textboxes:
+                    p_entry = {"index": j, "text": para.text, "style": para.style.name}
+                    if textboxes:
+                        p_entry["textboxes"] = textboxes
+                    paragraphs.append(p_entry)
                 for img_bytes, mime in _extract_images_from_para(para):
                     result.append(ImageContent(
                         type="image",
@@ -880,6 +1090,11 @@ def get_content(
             for child in doc.element.body:
                 if child is start_elem:
                     in_section = True
+                    # 标题段落自身若锚定了文本框，也同步输出到 Markdown
+                    if child in p_elem_map:
+                        _, start_para = p_elem_map[child]
+                        for tb in _extract_para_textboxes(start_para):
+                            sec_md_parts.append("\n".join(f"> [文本框] {line}" for line in tb.splitlines()))
                     continue
                 if end_elem is not None and child is end_elem:
                     break
@@ -890,6 +1105,8 @@ def get_content(
                     _, para = p_elem_map[child]
                     if para.text.strip():
                         sec_md_parts.append(para.text.strip())
+                    for tb in _extract_para_textboxes(para):
+                        sec_md_parts.append("\n".join(f"> [文本框] {line}" for line in tb.splitlines()))
                 elif child in t_elem_map:
                     t_idx, tbl = t_elem_map[child]
                     rows = [[cell.text for cell in row.cells] for row in tbl.rows]
@@ -912,7 +1129,7 @@ def get_content(
 
         meta = {
             "status": "ok",
-            "path": path,
+            "path": orig_path,
             "mode": "heading" if heading is not None else "section",
             "count": len(sec_indices),
         }
@@ -925,15 +1142,17 @@ def get_content(
             meta["warning"] = f"Sections out of range (0-{len(flat)-1}): {out_of_range}"
         result.insert(0, TextContent(type="text", text=json.dumps(meta, ensure_ascii=False)))
         return result
+    except PermissionError as e:
+        return [TextContent(type="text", text=json.dumps({"status": "error", "message": format_lock_error(path, e)}))]
     except Exception as e:
         return [TextContent(type="text", text=json.dumps({"status": "error", "message": str(e)}))]
 
 
 @mcp.tool()
 def grep(path: str, pattern: str, regex: bool = False) -> dict:
-    """Search for exact substring or regex in paragraphs and tables.
+    """Search for exact substring or regex across paragraphs, textboxes, tables, and headers/footers.
 
-    Searches across all document paragraphs and table cells.
+    Searches across all document paragraphs, embedded textboxes, table cells, and deduplicated headers/footers.
     Returns matched items with their enclosing heading path (chapter hierarchy),
     table headers, and surrounding context.
 
@@ -943,10 +1162,11 @@ def grep(path: str, pattern: str, regex: bool = False) -> dict:
         regex: If true, treat pattern as a Python regular expression.
     """
     try:
-        path, err = _handle_docx(path)
+        orig_path = path
+        resolved_path, err = _handle_docx(path)
         if err:
             return err
-        doc = Document(path)
+        doc = _open_doc_readonly(resolved_path)
         if regex:
             regex_pattern = re.compile(pattern, re.IGNORECASE)
             def _match(text: str) -> bool:
@@ -958,7 +1178,7 @@ def grep(path: str, pattern: str, regex: bool = False) -> dict:
         para_paths, table_paths = _get_element_heading_paths(doc)
         matches = []
 
-        # 1. Search paragraphs
+        # 1. Search paragraphs & embedded textboxes
         for i, para in enumerate(doc.paragraphs):
             if para.text.strip() and _match(para.text):
                 ctx_before = [doc.paragraphs[j].text for j in range(max(0, i - 1), i) if doc.paragraphs[j].text.strip()]
@@ -972,6 +1192,14 @@ def grep(path: str, pattern: str, regex: bool = False) -> dict:
                     "context_before": ctx_before,
                     "context_after": ctx_after,
                 })
+            for tb_text in _extract_para_textboxes(para):
+                if _match(tb_text):
+                    matches.append({
+                        "type": "textbox",
+                        "paragraph_index": i,
+                        "text": tb_text,
+                        "heading_path": para_paths.get(i, []),
+                    })
 
         # 2. Search tables
         for t_idx, table in enumerate(doc.tables):
@@ -995,9 +1223,32 @@ def grep(path: str, pattern: str, regex: bool = False) -> dict:
                         "row_data": row_texts,
                     })
 
+        # 3. Search headers & footers (deduplicated across linked sections)
+        headers, footers = _extract_headers_footers(doc)
+        for h in headers:
+            if _match(h["text"]):
+                item = {
+                    "type": "header",
+                    "section_index": h["section_index"],
+                    "text": h["text"],
+                }
+                if "variant" in h:
+                    item["variant"] = h["variant"]
+                matches.append(item)
+        for f in footers:
+            if _match(f["text"]):
+                item = {
+                    "type": "footer",
+                    "section_index": f["section_index"],
+                    "text": f["text"],
+                }
+                if "variant" in f:
+                    item["variant"] = f["variant"]
+                matches.append(item)
+
         return {
             "status": "ok",
-            "path": path,
+            "path": orig_path,
             "pattern": pattern,
             "regex": regex,
             "total_paragraphs": len(doc.paragraphs),
@@ -1007,5 +1258,7 @@ def grep(path: str, pattern: str, regex: bool = False) -> dict:
         }
     except re.error as e:
         return {"status": "error", "message": f"Invalid regex: {e}"}
+    except PermissionError as e:
+        return {"status": "error", "message": format_lock_error(path, e)}
     except Exception as e:
         return {"status": "error", "message": str(e)}

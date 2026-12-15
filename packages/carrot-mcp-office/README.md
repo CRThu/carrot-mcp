@@ -13,6 +13,7 @@ Carrot MCP Office Server — Excel and Word automation via MCP.
 | Tool | Description |
 |------|-------------|
 | `version` | Get server version info and backup configuration |
+| `convert_legacy` | Explicitly convert a legacy `.doc`/`.xls` file to `.docx`/`.xlsx` at a specified `output_path` |
 
 ### Excel Tools
 
@@ -35,13 +36,13 @@ Carrot MCP Office Server — Excel and Word automation via MCP.
 | `write_chart` | Create a chart (bar, line, pie, scatter) |
 | `format_range` | Format cells (font, color, alignment, merge/unmerge) |
 
-All Excel tools accept `.xls`/`.xlsx` files (`.xls` auto-converted on Windows).
+Read-only Excel tools accept `.xls`/`.xlsx` files (`.xls` auto-converted to internal cache on Windows). Write tools require `.xlsx` (use `convert_legacy` first for `.xls`).
 
 ### Word Tools
 
 | Tool | Description |
 |------|-------------|
-| `inspect` | Inspect document structure (paragraph count, table count and dimensions, image count, styles used). |
+| `inspect` | Inspect document structure (paragraph count, table count and dimensions, image count, textbox count, deduplicated headers/footers, styles used). |
 | `get_table` | Read table content as Markdown table (default) or 2D array (`format="json"`). Supports `row_range` slicing. |
 | `insert_para` | Insert paragraph(s) with multi-line (`\n`) or string list support |
 | `modify_para` | Modify paragraph text |
@@ -54,10 +55,10 @@ All Excel tools accept `.xls`/`.xlsx` files (`.xls` auto-converted on Windows).
 | `insert_image` | Insert an image |
 | `delete_image` | Delete an inline image |
 | `get_outline` | Get document outline as tree + flat list via OpenXML `w:outlineLvl` and bilingual heading recognition. Use flat array indices with `get_content`. |
-| `get_content` | Get paragraphs, tables, and images by `heading`, `section`, or `paragraph`. Returns clean Markdown (`format="markdown"`, default) or structured metadata for precision editing (`format="json"`). |
-| `grep` | Search for exact substring or regex across paragraphs and table cells. Returns matches with heading path hierarchy, table header, and row data. |
+| `get_content` | Get paragraphs (including embedded textboxes), tables, and images by `heading`, `section`, or `paragraph`. Returns clean Markdown (`format="markdown"`, default) or structured metadata for precision editing (`format="json"`). |
+| `grep` | Search for exact substring or regex across paragraphs, embedded textboxes, table cells, and headers/footers. Returns matches with heading path hierarchy, table header, and row data. |
 
-All Word tools accept `.doc`/`.docx` files (`.doc` auto-converted on Windows).
+Read-only Word tools accept `.doc`/`.docx` files (`.doc` auto-converted to internal cache on Windows). Write tools require `.docx` (use `convert_legacy` first for `.doc`).
 
 ### Backup Tools
 
@@ -97,11 +98,8 @@ Backups are stored in `%APPDATA%/carrot-mcp/office/` with mirrored directory str
 
 ## Legacy Format Conversion
 
-When you pass a `.doc` or `.xls` file path, the server automatically:
-1. Detects the legacy format
-2. If a `.docx`/`.xlsx` with the same name already exists in the same directory, reuses it directly (skips conversion)
-3. Otherwise converts via win32com (preserves original file)
-4. Operates on the `.docx`/`.xlsx` format
+- **Read-only tools**: When passed a `.doc` or `.xls` path, the server converts it via an isolated win32com subprocess (120s timeout, lock-tolerant temp copy) into `%TEMP%/carrot-mcp-office/<hash>/` (or `/tmp/carrot-mcp-office/<hash>/`), without polluting the source directory. Subsequent reads reuse the cached copy while the source file is unchanged.
+- **Write tools**: Legacy `.doc`/`.xls` cannot be edited in place and are explicitly rejected with guidance to call `convert_legacy(path, output_path)` first and then edit the converted `.docx`/`.xlsx`.
 
 Requires `pywin32` on Windows. Returns error on other platforms.
 
