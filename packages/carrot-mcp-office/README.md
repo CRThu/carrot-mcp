@@ -42,8 +42,8 @@ Read-only Excel tools accept `.xls`/`.xlsx` files (`.xls` auto-converted to inte
 
 | Tool | Description |
 |------|-------------|
-| `inspect` | Inspect document structure (paragraph count, table count and dimensions, image count, textbox count, deduplicated headers/footers, styles used). |
-| `get_table` | Read table content as Markdown table (default) or 2D array (`format="json"`). Supports `row_range` slicing. |
+| `inspect` | Inspect document structure (`total_paragraphs`, `table_count`, `image_count` including VML/OLE/table images, `ole_object_count`, `ole_objects` by ProgID, `math_count`, `textbox_count`, deduplicated `headers`/`footers`, `styles_used`). |
+| `get_table` | Read table content as Markdown table (default) or 2D array (`format="json"`). Converts inline OMML formulas to LaTeX and supports `row_range` slicing. |
 | `insert_para` | Insert paragraph(s) with multi-line (`\n`) or string list support |
 | `modify_para` | Modify paragraph text |
 | `format_para` | Format a paragraph (style, alignment, font) |
@@ -55,8 +55,8 @@ Read-only Excel tools accept `.xls`/`.xlsx` files (`.xls` auto-converted to inte
 | `insert_image` | Insert an image |
 | `delete_image` | Delete an inline image |
 | `get_outline` | Get document outline as tree + flat list via OpenXML `w:outlineLvl` and bilingual heading recognition. Use flat array indices with `get_content`. |
-| `get_content` | Get paragraphs (including embedded textboxes), tables, and images by `heading`, `section`, or `paragraph`. Returns clean Markdown (`format="markdown"`, default) or structured metadata for precision editing (`format="json"`). |
-| `grep` | Search for exact substring or regex across paragraphs, embedded textboxes, table cells, and headers/footers. Returns matches with heading path hierarchy, table header, and row data. |
+| `get_content` | Get paragraphs (including embedded textboxes and OMML formulas as LaTeX), tables, and images (DrawingML, VML, and Visio/MathType OLE previews — EMF/WMF auto-rasterized to PNG on Windows, including inside tables, in visual order) by `heading`, `section`, or `paragraph`. Returns clean Markdown (`format="markdown"`, default) or structured metadata for precision editing (`format="json"`). |
+| `grep` | Search for exact substring or regex across paragraphs, embedded textboxes, table cells, and headers/footers (including OMML formulas). Returns matches with heading path hierarchy, table header, and row data. |
 
 Read-only Word tools accept `.doc`/`.docx` files (`.doc` auto-converted to internal cache on Windows). Write tools require `.docx` (use `convert_legacy` first for `.doc`).
 
