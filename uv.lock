@@ -198,7 +198,7 @@ dev = [{ name = "pytest", specifier = ">=9.1.1" }]
 
 [[package]]
 name = "carrot-mcp-office"
-version = "0.2.11"
+version = "0.3.0"
 source = { editable = "packages/carrot-mcp-office" }
 dependencies = [
     { name = "fastmcp" },
